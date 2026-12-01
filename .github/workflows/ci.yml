@@ -29,7 +29,9 @@ jobs:
           done
           exit $rc
       - name: Python tests
-        run: python -m unittest tests/test_agent_modes.py
+        run: |
+          python -m unittest tests/test_agent_modes.py tests/test_claude_model_route.py
+          python -I tests/test_claude_profiles.py
 
   release-source:
     name: Release source

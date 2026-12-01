@@ -2,6 +2,35 @@
 
 One entry per release. The newest is at the top.
 
+## v1.3.0 (2026-12-01)
+
+- core-rules: the scope check uses the ticket only when there is one
+- a_c_claude_profile: token profiles skip the first-run login screen
+- a_c_claude_profile: token <name> copies the saved token to the clipboard
+- a_c_claude_profile: activate names an unnamed original sign-in
+- a_c_claude_profile: add activation and portable token auth
+- fix(agents): use the session model on custom Claude backends
+- a_c_claude_profile: keep MCP servers in sync on every launch
+- a_c_ai_sessions_report: --save writes each machine's report to mdnest
+- feat(scripts): a_c_zellij_snapshot works on macOS
+- feat(scripts): a_c_ai_sessions_report, a day-by-day raw report of Claude Code and Codex sessions
+- feat(scripts): a_c_zellij_snapshot saves and restores zellij sessions
+- Keep approved tasks focused on the smallest verified delivery
+- Require clear ticket scope before implementation or delegation
+- fix(scripts): keep --help working with macOS BSD sed
+- feat(scripts): a_c_claude_profile config to edit a profile's own settings
+- fix(scripts): a_c_claude_profile keeps per-profile settings across launches
+- core-rules: link ticket keys in written content, keep a ticket on its own question
+- rules: updating a ticket means a comment for its readers, not a description edit
+- answer-style: no statements about the document itself, cut repetition
+- fix(scripts): new sessions keep the parent's Claude profile
+- core-rules: a service's CLI first, MCP writes only as the same account
+- rules: uncommitted edits in push-to-main repos count as unfinished work
+- feat(agents): Jira and Confluence agents use acli only; scope rule in core rules
+- install: prune links and adapters left behind by deleted skills and agents
+- Point mdnest guidance at the CLI's own agent guide
+- a_c_task_start: send a handed-off session's questions to its parent (#9)
+
 ## v1.2.1 (2026-11-21)
 
 - a_c_task_start: a ticket is optional, and Jira is not assumed (fixes #5)

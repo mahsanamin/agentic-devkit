@@ -128,8 +128,9 @@ fact has a known expiry (an epic that will close, a temporary workaround), say s
 the next reader knows to re-check it.
 
 Write brain files with the tools you normally use for that brain. If the brain is a plain git
-repo, edit files directly. If it is served through a notes CLI, use the safe-write path for that
-CLI rather than piping markdown through a shell.
+repo, edit files directly. If it is served through a notes CLI, follow that CLI's own agent
+guide (for mdnest, `mdnest docs agents`) and send the content through stdin, never as an inline
+argument with hand-escaped backticks.
 
 **Into a memory source** (`memory/core-rules.md`, `machine/rules.md`, `machine/<name>.md`, or
 `machine/glossary.md`). Add to an existing heading; do not create a new one for a single line.

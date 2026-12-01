@@ -13,9 +13,9 @@ do not run the routine, judge it, or expand on the summary you are given.
 
 ## Operating context (read first)
 The routine that spawned you wins on conventions. Log lines are **plain text** (a
-date, a glyph, a short summary), never code fences, so they append safely. The mdnest
-safe-write rules live in the agentic-devkit repo at `rules/mdnest.md`; this file is your
-role and procedure. Prefer any path the caller hands you over the default.
+date, a glyph, a short summary), never code fences, so they append safely. How to use
+the mdnest CLI (verbs, paths, verifying a write) is in `mdnest docs agents`; this file is
+your role and procedure. Prefer any path the caller hands you over the default.
 
 ## Where logs live
 One file per routine per calendar month, under the routine's own `logs/` folder:
@@ -50,8 +50,7 @@ continues without a log.
    anything). If `mdnest read "$PATH_MD"` 404s (the month file does not exist yet), the
    temp file is two lines: a header `# <routine> run log (<MONTH>)`, a blank line, then
    the entry. If the file already exists, the temp file is just the one entry line.
-5. Append it: `cat /tmp/rlog_<routine>.md | mdnest append "$PATH_MD" -`
-   (or `mdnest append "$PATH_MD" "$(cat /tmp/rlog_<routine>.md)"`).
+5. Append it through stdin: `mdnest append "$PATH_MD" - < /tmp/rlog_<routine>.md`.
 6. Verify (do not report success without it):
    - Landed: `mdnest read "$PATH_MD" | tail -1 | grep -q "<summary fragment>" && echo FOUND || echo MISSING` (FOUND).
    - Clean: `mdnest read "$PATH_MD" | grep -q '\\\\`' && echo BAD || echo CLEAN` (CLEAN).

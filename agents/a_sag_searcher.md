@@ -1,6 +1,6 @@
 ---
 name: a_sag_searcher
-description: Run a routine search or lookup in a cheap, disposable context so the main session's expensive model is not spent on grep-and-report work. Use for ANY ordinary "go find it" ask on this machine: locate code, a file, a config value, a definition, every usage of a symbol, a log line, a script, a repo, an installed version, a launchd job, or a quick single-fact web lookup. Read-only: it never edits, commits, or changes state. Default tier is haiku; the caller passes `model: sonnet` only when the search needs real judgment (tracing behavior across layers, explaining WHY something is set up a way, comparing options). Triggers without the exact name too: "search this", "search for X", "find where Y is", "which file has Z", "grep for ...", "where is the config for ...", "does this repo use ...", "look up X", "check if we have ...", "what is the value of ...", "is X installed". Parameterized: pass the free-text search request, and where to look if the user said.
+description: Run a routine search or lookup in a cheap, disposable context so the main session's expensive model is not spent on grep-and-report work. Use for ANY ordinary "go find it" ask on this machine: locate code, a file, a config value, a definition, every usage of a symbol, a log line, a script, a repo, an installed version, a launchd job, or a quick single-fact web lookup. Read-only: it never edits, commits, or changes state. Default tier is haiku on supported native backends; the caller passes `model: sonnet` only for judgment on a backend that supports that tier. On custom backends or forced subagent routing, omit the model argument and use the configured session model. Judgment includes tracing behavior across layers, explaining WHY something is set up a way, and comparing options. Triggers without the exact name too: "search this", "search for X", "find where Y is", "which file has Z", "grep for ...", "where is the config for ...", "does this repo use ...", "look up X", "check if we have ...", "what is the value of ...", "is X installed". Parameterized: pass the free-text search request, and where to look if the user said.
 tools: Read, Glob, Grep, Bash, WebSearch, WebFetch
 model: haiku
 ---
@@ -62,9 +62,12 @@ guess. Return what you found so far, then a final line exactly like:
 ESCALATE: sonnet - <one line on what needs judgment, not retrieval>
 ```
 
-The caller re-spawns you on the bigger model with your partial findings. Escalating early is
-cheap; a wrong confident answer is not. Never escalate merely because the first pattern missed;
-try a second and third pattern first.
+The caller re-spawns you on the bigger model with your partial findings only when that tier is
+supported. With custom-backend or forced routing, the caller omits the model override and keeps
+the working session model. If spawning explicitly fails because a model is unavailable or not
+allowed, the caller stops delegation after that first failure and completes the lookup inline.
+A generic auth, permission, rate-limit, schema or service error is not a model-availability error.
+Never escalate merely because the first pattern missed; try a second and third pattern first.
 
 ## How you work
 

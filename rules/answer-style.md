@@ -83,6 +83,10 @@ Avoid these tells:
 - Facts without their consequence: say what it means for the reader ("so clear the cookie and
   you are a new person to us").
 - Lists that always arrive in threes. If there are four points, write four.
+- Statements about the document itself ("source of truth", "this page is a copy, change the
+  note first", "this section records the lessons", "nothing here needs action"). A plain link
+  to the other copy is enough. Before handing a document over, cut repetition: a point made in
+  the summary, a section and a table appears once.
 
 | Do not write | Write instead |
 |---|---|

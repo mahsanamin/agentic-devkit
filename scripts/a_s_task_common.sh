@@ -724,6 +724,45 @@ a_task_emit_env_hygiene() {
     printf '    *:%s:*) ;;\n' "$(a_task_scripts_dir)"
     printf '    *) PATH=%s:"$PATH"; export PATH ;;\n' "$(a_task_scripts_dir)"
     printf 'esac\n'
+    a_task_emit_claude_profile
+}
+
+# Print the lines that make a launcher's Claude use the SAME profile as the
+# session that asked for it.
+#
+# WHY. One machine can carry several Claude profiles (a_c_claude_profile makes a
+# launcher per profile, each setting CLAUDE_CONFIG_DIR to its own folder). The
+# launcher runs inside the zellij SERVER's environment, which belongs to whoever
+# first created that zellij session, not to the session asking for the tab. So a
+# profile session that started a task got a child on the DEFAULT profile, or on
+# whatever profile happened to create the zellij session: another account, other
+# settings, other memory, and a session registry the parent cannot see.
+#
+# The parent's value is baked in as a literal at generation time. When the parent
+# runs on the default profile the variable is unset, so a stray value from the
+# zellij server cannot win. The auth variables the profile launchers clear are
+# cleared here too when the parent does not have them; when the parent does have
+# them they are left alone and never written into the launcher file, which is a
+# plain temp file. The original login keeps CLAUDE_CONFIG_DIR unset for its
+# Keychain entry, so its separate routing marker travels with the launcher too.
+a_task_emit_claude_profile() {
+    printf '# --- same Claude profile as the parent session (see a_task_emit_claude_profile) ---\n'
+    if [ -n "${CLAUDE_CONFIG_DIR:-}" ]; then
+        printf 'export CLAUDE_CONFIG_DIR=%q\n' "$CLAUDE_CONFIG_DIR"
+    else
+        printf 'unset CLAUDE_CONFIG_DIR\n'
+    fi
+    if [ "${A_CLAUDE_PROFILE_ORIGINAL:-}" = 1 ] && [ -z "${CLAUDE_CONFIG_DIR:-}" ]; then
+        printf 'export A_CLAUDE_PROFILE_ORIGINAL=1\n'
+    else
+        printf 'unset A_CLAUDE_PROFILE_ORIGINAL\n'
+    fi
+    local v
+    for v in ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL CLAUDE_CODE_OAUTH_TOKEN; do
+        if [ -z "$(printenv "$v" 2>/dev/null)" ]; then
+            printf 'unset %s\n' "$v"
+        fi
+    done
 }
 
 # Absolute path of this toolkit's scripts/ directory. Derived from this library's

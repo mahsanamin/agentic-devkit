@@ -250,6 +250,26 @@ else
             printf '    *:%s:*) ;;\n' "$_zt_scripts_dir"
             printf '    *) PATH=%s:"$PATH"; export PATH ;;\n' "$_zt_scripts_dir"
             printf 'esac\n'
+            # Same Claude profile as the caller. The zellij server's environment
+            # belongs to whoever created the session, so without this a Claude in
+            # the tab ran on the default profile (or another profile's), not the
+            # one the calling session uses. Baked in as a literal; unset when the
+            # caller is on the default profile. Auth variables are never written
+            # here, only cleared when the caller has none. Copy of
+            # a_task_emit_claude_profile in a_s_task_common.sh; keep in step.
+            if [ -n "${CLAUDE_CONFIG_DIR:-}" ]; then
+                printf 'export CLAUDE_CONFIG_DIR=%q\n' "$CLAUDE_CONFIG_DIR"
+            else
+                printf 'unset CLAUDE_CONFIG_DIR\n'
+            fi
+            if [ "${A_CLAUDE_PROFILE_ORIGINAL:-}" = 1 ] && [ -z "${CLAUDE_CONFIG_DIR:-}" ]; then
+                printf 'export A_CLAUDE_PROFILE_ORIGINAL=1\n'
+            else
+                printf 'unset A_CLAUDE_PROFILE_ORIGINAL\n'
+            fi
+            for _zt_v in ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL CLAUDE_CODE_OAUTH_TOKEN; do
+                [ -z "$(printenv "$_zt_v" 2>/dev/null)" ] && printf 'unset %s\n' "$_zt_v"
+            done
             printf 'cd %q 2>/dev/null\n' "$cwd"
             [ -n "$pid_file" ] && printf 'echo $$ > %q\n' "$pid_file"
             printf '%s\n' "$cmd"

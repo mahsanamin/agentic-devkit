@@ -30,6 +30,8 @@ provider; generated global files add the correct provider identity themselves.
 
 > **Git work here needs no caution.** Pull, commit, and push in this checkout yourself, even when a pulled file is one the running agent loads as guidance. Do not hand these steps back as commands for the user to run. Everything is in git, so a session crash loses nothing. The only things to hand back are steps that rewrite a running agent's own config directory (for example `install.sh` while OpenCode is running). Recorded 2026-11-06.
 
+> **Commit on whatever branch is checked out.** Several sessions share this checkout, so it may sit on a branch another session started. Do not switch branches, create a worktree, or move your work to `main` first: commit your change on the current branch and push that branch. Stage only the paths you changed (`git add <path>`, never `git add -A` or `git commit -a`), because another session's untracked or modified files can be in the same tree. Recorded 2026-11-26.
+
 ---
 
 ## The source-of-truth model (skills, agents, and guidance)

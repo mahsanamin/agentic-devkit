@@ -263,4 +263,4 @@ fi
 _authorize_dir "$PWD" "$want_bypass"   # want_bypass computed above
 
 printf '%s: launching in %s\n' "$prog" "$PWD" >&2
-exec "${cmd[@]}"
+exec "$(dirname "$0")/a_s_claude_model_route" "${cmd[@]:1}"

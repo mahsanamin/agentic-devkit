@@ -110,6 +110,8 @@ a_c_doctor   # green ticks, or what is wrong and the command that fixes it
 
 **One command after every pull.** `install.sh` is the update command, not just the install
 command — it re-links anything new and rebuilds your generated memory.
+It also removes the links and generated agent files it made for a skill or agent that was
+deleted from the repo, and nothing else (each checkout, core or overlay, prunes only its own).
 
 ```bash
 cd ~/agentic-devkit

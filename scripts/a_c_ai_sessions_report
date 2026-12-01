@@ -1,0 +1,769 @@
+#!/usr/bin/env python3
+"""
+a_c_ai_sessions_report - a day-by-day raw report of what Claude Code and Codex
+sessions did on this machine, meant to be fed to an LLM later for a polished
+write-up.
+
+It reads the session transcripts on disk (live and closed sessions alike) and
+groups activity by local calendar day. Under each day you get one block per
+session: tool, title, repo, branch, active time window, model, the prompts that
+were typed (with time), the last reply to each prompt, the tools it used, files
+it changed, notable commands (commits, pushes, PRs), and PR links / ticket keys
+it saw. A session that ran across several days shows up under each day with
+only that day's prompts.
+
+Usage:
+  a_c_ai_sessions_report                      # last 3 days (today + 2 before)
+  a_c_ai_sessions_report 2026-11-24           # one day
+  a_c_ai_sessions_report 2026-11-20 2026-11-24   # several specific days
+  a_c_ai_sessions_report --from 2026-11-01 --to 2026-11-07
+  a_c_ai_sessions_report --days 7             # last 7 days
+  a_c_ai_sessions_report yesterday --tool codex
+  a_c_ai_sessions_report --out ~/report.md    # write to a file
+  a_c_ai_sessions_report --out-dir ~/ai-days  # one file per day: <date>.md
+  a_c_ai_sessions_report --json               # same data as JSON
+  a_c_ai_sessions_report --save --days 7      # write to mdnest <dir>/<machine>/status.md
+
+Dates: YYYY-MM-DD (also DD-MM-YYYY, "today", "yesterday"). Days are local time.
+
+Options:
+  --days N             window size when no date is given (default 3)
+  --from D / --to D    inclusive range
+  --tool T             claude | codex | all (default all)
+  --brief              prompts only, no replies
+  --full               do not truncate prompts or replies
+  --max-chars N        truncation length for prompts (default 1500; replies get half)
+  --include-subagents  also list Codex sub-agent threads as their own sessions
+  --project S          only sessions whose cwd or repo contains S
+  --no-redact          keep strings that look like secrets (default: masked)
+  --claude-dir DIR     extra Claude config dir to scan (repeatable). Default:
+                       $CLAUDE_CONFIG_DIR, ~/.claude, ~/.claude-profiles/*
+  --codex-dir DIR      Codex home (default $CODEX_HOME or ~/.codex)
+  --save               write the Markdown report to mdnest at
+                       <dir>/<machine>/status.md, replacing the last one, so
+                       several machines can each keep theirs side by side.
+                       <dir> is $A_STATUS_DATA_MDNEST_DIR (set from
+                       STATUS_DATA_MDNEST_DIR in the root config), <machine> is
+                       $MACHINE_NAME
+  --save-dir DIR       mdnest folder to save under instead (implies --save)
+  --machine NAME       machine folder name instead of $MACHINE_NAME
+
+Read-only. Output goes to stdout or the file you name. Only --save sends it
+anywhere: to your own mdnest server.
+"""
+
+import argparse
+import datetime as dt
+import glob
+import json
+import os
+import re
+import socket
+import sys
+from collections import Counter, OrderedDict
+
+HOME = os.path.expanduser("~")
+LOCAL_TZ = dt.datetime.now().astimezone().tzinfo
+
+PR_RE = re.compile(r"https://github\.com/[\w.-]+/[\w.-]+/pull/\d+")
+TICKET_RE = re.compile(r"\b[A-Z][A-Z0-9]{1,9}-\d{1,6}\b")
+TICKET_IGNORE = {"UTF-8", "SHA-256", "SHA-1", "ISO-8601", "X-11", "GPT-4", "GPT-5", "GPT-6"}
+NOTABLE_CMD_RE = re.compile(
+    r"\b(git\s+(commit|push|merge|rebase|tag|cherry-pick|revert|worktree\s+add)"
+    r"|gh\s+(pr|issue|release)\s+\w+"
+    r"|a_c_task_\w+|a_g_worktree_\w+|acli\s+jira\s+\w+"
+    r"|docker\s+(compose\s+)?(up|down|build|push)"
+    r"|kubectl\s+(apply|delete|rollout)"
+    r"|(npm|pnpm|yarn)\s+(publish|run\s+deploy)|cap\s+\w+\s+deploy)"
+)
+SECRET_RES = [
+    re.compile(r"\b(sk-(ant-)?[A-Za-z0-9_-]{20,})"),
+    re.compile(r"\b(gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})"),
+    re.compile(r"\b(xox[abprs]-[A-Za-z0-9-]{10,})"),
+    re.compile(r"\b(AKIA[0-9A-Z]{16})\b"),
+    re.compile(r"\b(eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})"),
+    re.compile(r"(?i)\b((?:password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token)\s*[:=]\s*)(['\"]?)[^\s'\"]{6,}"),
+]
+SYS_TAG_RE = re.compile(
+    r"<(system-reminder|local-command-caveat|local-command-stdout|local-command-stderr|"
+    r"command-message|command-args|task-notification|user-prompt-submit-hook)>.*?</\1>",
+    re.S,
+)
+CMD_NAME_RE = re.compile(r"<command-name>(.*?)</command-name>", re.S)
+CMD_ARGS_RE = re.compile(r"<command-args>(.*?)</command-args>", re.S)
+
+REDACT = True
+
+
+# ----------------------------------------------------------------- helpers ---
+
+def redact(text):
+    if not REDACT or not text:
+        return text
+    for i, rx in enumerate(SECRET_RES):
+        if i == len(SECRET_RES) - 1:
+            text = rx.sub(lambda m: m.group(1) + m.group(2) + "[REDACTED]", text)
+        else:
+            text = rx.sub("[REDACTED]", text)
+    return text
+
+
+def clip(text, n):
+    text = (text or "").strip()
+    if n and len(text) > n:
+        return text[:n].rstrip() + f" ...[+{len(text) - n} chars]"
+    return text
+
+
+def parse_ts(value):
+    if not value:
+        return None
+    try:
+        if isinstance(value, (int, float)):
+            return dt.datetime.fromtimestamp(value, tz=dt.timezone.utc).astimezone(LOCAL_TZ)
+        s = value.replace("Z", "+00:00")
+        # trim fractional seconds to 6 digits for older Pythons
+        s = re.sub(r"(\.\d{6})\d+", r"\1", s)
+        d = dt.datetime.fromisoformat(s)
+        if d.tzinfo is None:
+            d = d.replace(tzinfo=dt.timezone.utc)
+        return d.astimezone(LOCAL_TZ)
+    except (ValueError, TypeError):
+        return None
+
+
+def parse_day(token):
+    t = token.strip().lower()
+    today = dt.datetime.now(LOCAL_TZ).date()
+    if t == "today":
+        return today
+    if t == "yesterday":
+        return today - dt.timedelta(days=1)
+    for fmt in ("%Y-%m-%d", "%d-%m-%Y", "%Y/%m/%d", "%d/%m/%Y"):
+        try:
+            return dt.datetime.strptime(token, fmt).date()
+        except ValueError:
+            pass
+    raise SystemExit(f"a_c_ai_sessions_report: cannot read date '{token}' (use YYYY-MM-DD)")
+
+
+def repo_label(cwd):
+    if not cwd:
+        return "unknown"
+    cwd = cwd.replace("file://", "")
+    m = re.search(r"/WorkTrees/([^/]+)/", cwd + "/")
+    if m:
+        return m.group(1)
+    m = re.search(r"/\.claude/worktrees/[^/]+", cwd)
+    if m:
+        cwd = cwd[: m.start()]
+    return os.path.basename(cwd.rstrip("/")) or cwd
+
+
+def short_title(text):
+    first = (text or "").strip().splitlines()[0] if (text or "").strip() else ""
+    return first if len(first) <= 70 else first[:67].rstrip() + "..."
+
+
+def tickets_in(text):
+    return {t for t in TICKET_RE.findall(text or "") if t not in TICKET_IGNORE}
+
+
+class Turn:
+    __slots__ = ("ts", "prompt", "reply", "tools", "files", "commands", "prs")
+
+    def __init__(self, ts, prompt):
+        self.ts = ts
+        self.prompt = prompt
+        self.reply = ""
+        self.tools = Counter()
+        self.files = OrderedDict()
+        self.commands = []
+        self.prs = set()
+
+
+class Session:
+    def __init__(self, tool, sid, path):
+        self.tool = tool
+        self.sid = sid
+        self.path = path
+        self.title = ""
+        self.cwd = ""
+        self.branch = ""
+        self.model = ""
+        self.entry = ""
+        self.profile = ""
+        self.live = None
+        self.turns = []
+        self.activity = []  # every event timestamp, for per-day spans
+        self.tickets = set()
+
+    def add_turn(self, ts, prompt):
+        t = Turn(ts, prompt)
+        self.turns.append(t)
+        self.tickets |= tickets_in(prompt)
+        return t
+
+
+# ------------------------------------------------------------------ claude ---
+
+def claude_dirs(extra):
+    dirs = []
+    for d in extra + [os.environ.get("CLAUDE_CONFIG_DIR", ""), os.path.join(HOME, ".claude")]:
+        if d and os.path.isdir(d):
+            dirs.append(d)
+    dirs += sorted(glob.glob(os.path.join(HOME, ".claude-profiles", "*")))
+    seen, out = set(), []
+    for d in dirs:
+        r = os.path.realpath(d)
+        if r not in seen and os.path.isdir(os.path.join(d, "projects")):
+            seen.add(r)
+            out.append(d)
+    return out
+
+
+def claude_live_ids(cfg_dir):
+    ids = set()
+    for f in glob.glob(os.path.join(cfg_dir, "sessions", "*.json")):
+        try:
+            o = json.load(open(f))
+            pid = int(o.get("pid") or 0)
+            if pid:
+                os.kill(pid, 0)
+                ids.add(o.get("sessionId"))
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            pass
+    return ids
+
+
+def claude_prompt_text(msg):
+    content = msg.get("content")
+    if isinstance(content, str):
+        raw = content
+    elif isinstance(content, list):
+        if any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
+            return None
+        raw = "\n".join(b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text")
+    else:
+        return None
+    name = CMD_NAME_RE.search(raw)
+    if name:  # slash command: keep "/name args"
+        args = CMD_ARGS_RE.search(raw)
+        return (name.group(1).strip() + " " + (args.group(1).strip() if args else "")).strip()
+    text = SYS_TAG_RE.sub("", raw).strip()
+    if not text or text.startswith("Caveat:") or text.startswith("[Request interrupted"):
+        return None
+    return text
+
+
+def scan_claude(cfg_dir, start_epoch):
+    live = claude_live_ids(cfg_dir)
+    profile = "" if os.path.realpath(cfg_dir) == os.path.realpath(os.path.join(HOME, ".claude")) else os.path.basename(cfg_dir)
+    for path in glob.glob(os.path.join(cfg_dir, "projects", "*", "*.jsonl")):
+        try:
+            if os.path.getmtime(path) < start_epoch:
+                continue
+        except OSError:
+            continue
+        s = Session("claude", os.path.basename(path)[:-6], path)
+        s.profile = profile
+        s.live = s.sid in live
+        turn = None
+        tool_names = {}
+        try:
+            fh = open(path, errors="replace")
+        except OSError:
+            continue
+        with fh:
+            for line in fh:
+                if not ('"user"' in line or '"assistant"' in line or "-title" in line):
+                    continue
+                try:
+                    o = json.loads(line)
+                except ValueError:
+                    continue
+                typ = o.get("type")
+                if typ == "ai-title" and not s.title.startswith("*"):
+                    s.title = o.get("aiTitle") or s.title
+                    continue
+                if typ == "custom-title":
+                    s.title = "*" + (o.get("customTitle") or o.get("title") or "")
+                    continue
+                if typ not in ("user", "assistant") or o.get("isSidechain"):
+                    continue
+                ts = parse_ts(o.get("timestamp"))
+                if ts:
+                    s.activity.append(ts)
+                s.cwd = o.get("cwd") or s.cwd
+                s.branch = o.get("gitBranch") or s.branch
+                s.entry = o.get("entrypoint") or s.entry
+                msg = o.get("message") if isinstance(o.get("message"), dict) else {}
+                if typ == "user":
+                    content = msg.get("content")
+                    if isinstance(content, list):
+                        for b in content:
+                            if isinstance(b, dict) and b.get("type") == "tool_result":
+                                body = b.get("content")
+                                body = json.dumps(body) if not isinstance(body, str) else body
+                                if turn:
+                                    turn.prs |= set(PR_RE.findall(body or ""))
+                    if o.get("isMeta"):
+                        continue
+                    text = claude_prompt_text(msg)
+                    if text and ts:
+                        turn = s.add_turn(ts, text)
+                    continue
+                # assistant
+                if msg.get("model") and not msg["model"].startswith("<"):
+                    s.model = msg["model"]
+                for b in msg.get("content") or []:
+                    if not isinstance(b, dict):
+                        continue
+                    if b.get("type") == "text" and b.get("text", "").strip():
+                        if turn:
+                            turn.reply = b["text"]
+                            turn.prs |= set(PR_RE.findall(b["text"]))
+                    elif b.get("type") == "tool_use" and turn:
+                        name = b.get("name", "?")
+                        inp = b.get("input") or {}
+                        if name.startswith("mcp__"):
+                            name = "mcp:" + name.split("__", 2)[-1]
+                        turn.tools[name] += 1
+                        tool_names[b.get("id")] = name
+                        fp = inp.get("file_path") or inp.get("notebook_path")
+                        if name in ("Edit", "Write", "MultiEdit", "NotebookEdit") and fp:
+                            turn.files[fp] = True
+                        cmd = inp.get("command")
+                        if name == "Bash" and isinstance(cmd, str):
+                            turn.commands.append(cmd)
+                        if name in ("Agent", "Task") and inp.get("description"):
+                            turn.commands.append("[agent] " + str(inp.get("subagent_type", "")) + ": " + inp["description"])
+        if s.title.startswith("*"):
+            s.title = s.title[1:]
+        if not s.title and s.turns:
+            s.title = short_title(s.turns[0].prompt)
+        yield s
+
+
+# ------------------------------------------------------------------- codex ---
+
+def codex_titles(codex_home):
+    titles = {}
+    try:
+        for line in open(os.path.join(codex_home, "session_index.jsonl"), errors="replace"):
+            try:
+                o = json.loads(line)
+                if o.get("id") and o.get("thread_name"):
+                    titles[o["id"]] = o["thread_name"]  # later lines win
+            except ValueError:
+                pass
+    except OSError:
+        pass
+    return titles
+
+
+def scan_codex(codex_home, start_epoch, include_subagents):
+    titles = codex_titles(codex_home)
+    paths = glob.glob(os.path.join(codex_home, "sessions", "**", "*.jsonl"), recursive=True)
+    paths += glob.glob(os.path.join(codex_home, "archived_sessions", "**", "*.jsonl"), recursive=True)
+    for path in paths:
+        try:
+            if os.path.getmtime(path) < start_epoch:
+                continue
+        except OSError:
+            continue
+        s = None
+        turn = None
+        last_phase_final = False
+        try:
+            fh = open(path, errors="replace")
+        except OSError:
+            continue
+        with fh:
+            for line in fh:
+                if not ('"session_meta"' in line or '"item_completed"' in line or '"turn_context"' in line):
+                    continue
+                try:
+                    o = json.loads(line)
+                except ValueError:
+                    continue
+                typ = o.get("type")
+                p = o.get("payload") or {}
+                if typ == "session_meta":
+                    if s is not None:
+                        continue
+                    src = p.get("source")
+                    if isinstance(src, dict) and "subagent" in src and not include_subagents:
+                        break
+                    sid = p.get("id") or p.get("session_id") or os.path.basename(path)
+                    s = Session("codex", sid, path)
+                    s.cwd = p.get("cwd", "")
+                    s.branch = (p.get("git") or {}).get("branch", "") or ""
+                    s.entry = (p.get("originator") or "") + ("/" + src if isinstance(src, str) else "/subagent" if src else "")
+                    s.title = titles.get(sid, "")
+                    continue
+                if s is None:
+                    continue
+                if typ == "turn_context":
+                    s.model = p.get("model") or s.model
+                    s.cwd = p.get("cwd") or s.cwd
+                    continue
+                if p.get("type") != "item_completed":
+                    continue
+                ts = parse_ts(o.get("timestamp"))
+                if ts:
+                    s.activity.append(ts)
+                it = p.get("item") or {}
+                kind = it.get("type")
+                if kind == "UserMessage":
+                    text = "\n".join(c.get("text", "") for c in it.get("content") or [] if isinstance(c, dict)).strip()
+                    if text and ts:
+                        turn = s.add_turn(ts, text)
+                        last_phase_final = False
+                elif kind == "AgentMessage":
+                    text = "\n".join(c.get("text", "") for c in it.get("content") or [] if isinstance(c, dict)).strip()
+                    if turn:
+                        turn.prs |= set(PR_RE.findall(text))
+                    if turn and text:
+                        final = it.get("phase") == "final_answer"
+                        if final or not last_phase_final:
+                            turn.reply = text
+                            last_phase_final = final
+                elif not turn:
+                    continue
+                elif kind == "CommandExecution":
+                    turn.tools["shell"] += 1
+                    cmd = it.get("command")
+                    cmd = cmd[-1] if isinstance(cmd, list) and cmd else cmd
+                    if isinstance(cmd, str):
+                        turn.commands.append(cmd)
+                    out = it.get("aggregated_output") or it.get("output") or ""
+                    if isinstance(out, str):
+                        turn.prs |= set(PR_RE.findall(out))
+                elif kind == "FileChange":
+                    turn.tools["file_change"] += 1
+                    for fp in (it.get("changes") or {}):
+                        turn.files[fp] = True
+                elif kind == "McpToolCall":
+                    turn.tools["mcp:" + str(it.get("tool", "?"))] += 1
+                elif kind == "Extension":
+                    turn.tools[str(it.get("kind", "extension"))] += 1
+                elif kind in ("SubAgentActivity", "CollabAgentToolCall"):
+                    if kind == "SubAgentActivity" and it.get("kind") == "started":
+                        turn.tools["subagent"] += 1
+                        turn.commands.append("[agent] " + str(it.get("agent_path", "")))
+                elif kind == "ImageView":
+                    turn.tools["image_view"] += 1
+        if s is not None:
+            if not s.title and s.turns:
+                s.title = short_title(s.turns[0].prompt)
+            yield s
+
+
+# ------------------------------------------------------------------ report ---
+
+def day_view(s, day):
+    turns = [t for t in s.turns if t.ts.date() == day]
+    acts = [a for a in s.activity if a.date() == day]
+    if not turns:
+        return None
+    tools, files, cmds, prs = Counter(), OrderedDict(), [], set()
+    for t in turns:
+        prs |= t.prs
+        tools.update(t.tools)
+        files.update(t.files)
+        cmds += t.commands
+    notable = []
+    for c in cmds:
+        first = c.strip().splitlines()[0] if c.strip() else ""
+        if first.startswith("[agent]") or NOTABLE_CMD_RE.search(c):
+            if first not in notable:
+                notable.append(first)
+    tickets = set(s.tickets & set().union(*(tickets_in(t.prompt) for t in turns))) | tickets_in(s.branch)
+    return {
+        "tool": s.tool,
+        "session_id": s.sid,
+        "title": s.title,
+        "repo": repo_label(s.cwd),
+        "cwd": s.cwd,
+        "branch": s.branch,
+        "model": s.model,
+        "entrypoint": s.entry,
+        "profile": s.profile,
+        "live": s.live,
+        "first": min(acts or [t.ts for t in turns]),
+        "last": max(acts or [t.ts for t in turns]),
+        "tools": tools,
+        "files": list(files),
+        "notable_commands": notable,
+        "command_count": len(cmds),
+        "prs": sorted(prs),
+        "tickets": sorted(tickets),
+        "turns": turns,
+        "transcript": s.path,
+    }
+
+
+def resume_cmd(v):
+    if v["tool"] == "claude":
+        pre = f"CLAUDE_CONFIG_DIR=~/.claude-profiles/{v['profile']} " if v["profile"] else ""
+        return f"{pre}claude --resume {v['session_id']}"
+    return f"codex resume {v['session_id']}"
+
+
+def hm(d):
+    return d.strftime("%H:%M")
+
+
+def render_md(days, views, args, sources):
+    out = []
+    tzname = dt.datetime.now(LOCAL_TZ).strftime("%Z (UTC%z)")
+    out.append("# AI sessions report")
+    out.append("")
+    out.append(f"- Generated: {dt.datetime.now(LOCAL_TZ).strftime('%Y-%m-%d %H:%M')} {tzname}")
+    out.append(f"- Host: {socket.gethostname()}")
+    out.append(f"- Days: {', '.join(d.isoformat() for d in days)} (newest first, local time)")
+    out.append(f"- Sources: {'; '.join(sources)}")
+    out.append("- Raw data for an LLM to summarize. Prompts are what the user typed; \"Reply\" is the agent's last message for that prompt.")
+    pmax = None if args.full else args.max_chars
+    rmax = None if args.full else max(200, args.max_chars // 2)
+    for day in days:
+        vs = views.get(day, [])
+        out.append("")
+        out.append(f"## {day.isoformat()} ({day.strftime('%A')})")
+        out.append("")
+        if not vs:
+            out.append("No Claude or Codex activity recorded on this day.")
+            continue
+        by_tool = Counter(v["tool"] for v in vs)
+        prompts = sum(len(v["turns"]) for v in vs)
+        repos = sorted({v["repo"] for v in vs})
+        out.append(f"- Sessions: {len(vs)} (" + ", ".join(f"{k.capitalize()} {n}" for k, n in sorted(by_tool.items())) + ")")
+        out.append(f"- Prompts: {prompts}")
+        out.append(f"- Repos: {', '.join(repos)}")
+        all_prs = sorted({p for v in vs for p in v["prs"]})
+        all_tix = sorted({t for v in vs for t in v["tickets"]})
+        if all_tix:
+            out.append(f"- Ticket keys seen: {', '.join(all_tix)}")
+        if all_prs:
+            out.append(f"- PR links mentioned: {', '.join(all_prs)}")
+        for i, v in enumerate(vs, 1):
+            out.append("")
+            out.append(f"### {day.isoformat()} #{i} [{v['tool'].capitalize()}] {v['title'] or '(untitled)'}")
+            out.append("")
+            status = "running" if v["live"] else ("closed" if v["live"] is False else "unknown")
+            out.append(f"- Repo: {v['repo']} | branch: {v['branch'] or '-'} | cwd: `{v['cwd']}`")
+            out.append(f"- Active: {hm(v['first'])} to {hm(v['last'])} | prompts: {len(v['turns'])} | model: {v['model'] or '-'} | status: {status}"
+                       + (f" | via: {v['entrypoint']}" if v["entrypoint"] else "")
+                       + (f" | profile: {v['profile']}" if v["profile"] else ""))
+            out.append(f"- Session: `{v['session_id']}` | resume: `{resume_cmd(v)}`")
+            if v["tools"]:
+                out.append("- Tools used: " + ", ".join(f"{k} x{n}" for k, n in v["tools"].most_common(15)))
+            if v["files"]:
+                shown = v["files"][:25]
+                more = len(v["files"]) - len(shown)
+                out.append("- Files changed: " + ", ".join(f"`{f}`" for f in shown) + (f" (+{more} more)" if more > 0 else ""))
+            if v["notable_commands"]:
+                out.append("- Notable actions:")
+                for c in v["notable_commands"][:20]:
+                    out.append(f"  - `{redact(clip(c, 160))}`")
+            if v["tickets"]:
+                out.append(f"- Ticket keys: {', '.join(v['tickets'])}")
+            if v["prs"]:
+                out.append(f"- PR links mentioned: {', '.join(v['prs'])}")
+            out.append("")
+            out.append("Prompts:")
+            out.append("")
+            for n, t in enumerate(v["turns"], 1):
+                extra = []
+                if t.tools:
+                    extra.append(", ".join(f"{k} x{c}" for k, c in t.tools.most_common(6)))
+                if t.files:
+                    extra.append(f"{len(t.files)} file(s) changed")
+                out.append(f"{n}. [{hm(t.ts)}] {fence_inline(redact(clip(t.prompt, pmax)))}")
+                if extra:
+                    out.append(f"   - Actions: {'; '.join(extra)}")
+                if not args.brief and t.reply:
+                    out.append(f"   - Reply: {fence_inline(redact(clip(t.reply, rmax)))}")
+    out.append("")
+    return "\n".join(out)
+
+
+def fence_inline(text):
+    """Keep multi-line text inside its list item by indenting continuation lines."""
+    lines = text.splitlines() or [""]
+    return lines[0] + "".join("\n     " + ln for ln in lines[1:])
+
+
+def to_json(days, views, args):
+    pmax = None if args.full else args.max_chars
+    rmax = None if args.full else max(200, args.max_chars // 2)
+    res = {"generated": dt.datetime.now(LOCAL_TZ).isoformat(), "host": socket.gethostname(), "days": []}
+    for day in days:
+        sessions = []
+        for v in views.get(day, []):
+            d = {k: v[k] for k in ("tool", "session_id", "title", "repo", "cwd", "branch", "model",
+                                   "entrypoint", "profile", "live", "files", "command_count", "prs",
+                                   "tickets", "transcript")}
+            d["first"] = v["first"].isoformat()
+            d["last"] = v["last"].isoformat()
+            d["tools"] = dict(v["tools"])
+            d["notable_commands"] = [redact(c) for c in v["notable_commands"]]
+            d["resume"] = resume_cmd(v)
+            d["turns"] = [{
+                "time": t.ts.isoformat(),
+                "prompt": redact(clip(t.prompt, pmax)),
+                "reply": None if args.brief else redact(clip(t.reply, rmax)),
+                "tools": dict(t.tools),
+                "files": list(t.files),
+            } for t in v["turns"]]
+            sessions.append(d)
+        res["days"].append({"date": day.isoformat(), "sessions": sessions})
+    return json.dumps(res, indent=2, ensure_ascii=False)
+
+
+# -------------------------------------------------------------------- main ---
+
+def save_mdnest(body, days_desc, args):
+    """Write the report to <dir>/<machine>/status.md in mdnest, one file per machine."""
+    import subprocess
+    base = (args.save_dir or os.environ.get("A_STATUS_DATA_MDNEST_DIR", "")).rstrip("/")
+    machine = args.machine or os.environ.get("A_MACHINE_NAME") or os.environ.get("MACHINE_NAME", "")
+    if not base or not machine:
+        sys.stderr.write("--save needs a folder ($A_STATUS_DATA_MDNEST_DIR or --save-dir) "
+                         "and a machine name ($MACHINE_NAME or --machine).\n")
+        return 2
+    if args.json:
+        sys.stderr.write("--save writes Markdown, drop --json.\n")
+        return 2
+    now = dt.datetime.now(LOCAL_TZ)
+    head = (f"# AI sessions on {machine}\n\n"
+            f"Written {now.strftime('%Y-%m-%d %H:%M')} (UTC{now.strftime('%z')[:3]}:{now.strftime('%z')[3:]}), "
+            f"covering {days_desc[-1]} to {days_desc[0]}. Days and times are this machine's local time "
+            f"(UTC{now.strftime('%z')[:3]}:{now.strftime('%z')[3:]}).\n\n")
+    path = f"{base}/{machine}/status.md"
+    # The mdnest CLI hands the content to curl as one argument, which fails above about
+    # 128 KB, so send it in chunks cut at line ends: replace the file, then append the rest.
+    text, chunks = head + body, []
+    while text:
+        cut = len(text) if len(text) <= 90000 else (text.rfind("\n", 0, 90000) + 1 or 90000)
+        chunks.append(text[:cut])
+        text = text[cut:]
+
+    def run(verb, chunk):
+        r = subprocess.run(["mdnest", verb, path, "-"], input=chunk.encode(), capture_output=True)
+        return r.returncode == 0 and b'"error"' not in r.stdout, (r.stderr or r.stdout).decode().strip()
+
+    ok, err = run("write", chunks[0])
+    if not ok:
+        ok, err = run("create", chunks[0])
+    for chunk in chunks[1:]:
+        if not ok:
+            break
+        ok, err = run("append", chunk)
+    if not ok:
+        sys.stderr.write(f"mdnest could not save {path}: {err}\n")
+        return 1
+    print(path)
+    return 0
+
+
+def main():
+    global REDACT
+    ap = argparse.ArgumentParser(add_help=False)
+    ap.add_argument("dates", nargs="*")
+    ap.add_argument("--from", dest="date_from")
+    ap.add_argument("--to", dest="date_to")
+    ap.add_argument("--days", type=int, default=3)
+    ap.add_argument("--tool", choices=("claude", "codex", "all"), default="all")
+    ap.add_argument("--brief", action="store_true")
+    ap.add_argument("--full", action="store_true")
+    ap.add_argument("--max-chars", type=int, default=1500)
+    ap.add_argument("--include-subagents", action="store_true")
+    ap.add_argument("--project")
+    ap.add_argument("--no-redact", action="store_true")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--out")
+    ap.add_argument("--out-dir")
+    ap.add_argument("--claude-dir", action="append", default=[])
+    ap.add_argument("--codex-dir", default=os.environ.get("CODEX_HOME") or os.path.join(HOME, ".codex"))
+    ap.add_argument("--save", action="store_true")
+    ap.add_argument("--save-dir")
+    ap.add_argument("--machine")
+    ap.add_argument("-h", "--help", action="store_true")
+    args = ap.parse_args()
+    if args.help:
+        print(__doc__.strip())
+        return 0
+    REDACT = not args.no_redact
+
+    today = dt.datetime.now(LOCAL_TZ).date()
+    if args.dates:
+        days = sorted({parse_day(d) for d in args.dates})
+    elif args.date_from or args.date_to:
+        a = parse_day(args.date_from) if args.date_from else today
+        b = parse_day(args.date_to) if args.date_to else today
+        if b < a:
+            a, b = b, a
+        days = [a + dt.timedelta(days=i) for i in range((b - a).days + 1)]
+    else:
+        n = max(1, args.days)
+        days = [today - dt.timedelta(days=i) for i in range(n - 1, -1, -1)]
+    dayset = set(days)
+    start_epoch = dt.datetime.combine(min(days), dt.time.min, LOCAL_TZ).timestamp()
+
+    sessions, sources = [], []
+    if args.tool in ("claude", "all"):
+        for d in claude_dirs(args.claude_dir):
+            sources.append(f"Claude Code {d.replace(HOME, '~')}/projects")
+            sessions += list(scan_claude(d, start_epoch))
+    if args.tool in ("codex", "all") and os.path.isdir(args.codex_dir):
+        sources.append(f"Codex {args.codex_dir.replace(HOME, '~')}/sessions")
+        sessions += list(scan_codex(args.codex_dir, start_epoch, args.include_subagents))
+
+    seen = set()
+    views = {}
+    for s in sessions:
+        key = (s.tool, s.sid)
+        if key in seen:
+            continue
+        seen.add(key)
+        if args.project and args.project not in (s.cwd + "|" + repo_label(s.cwd)):
+            continue
+        for day in {t.ts.date() for t in s.turns} & dayset:
+            v = day_view(s, day)
+            if v:
+                views.setdefault(day, []).append(v)
+    for day in views:
+        views[day].sort(key=lambda v: v["first"])
+
+    days_desc = sorted(days, reverse=True)
+    if args.out_dir:
+        os.makedirs(os.path.expanduser(args.out_dir), exist_ok=True)
+        for day in days_desc:
+            ext = "json" if args.json else "md"
+            p = os.path.join(os.path.expanduser(args.out_dir), f"{day.isoformat()}.{ext}")
+            body = to_json([day], views, args) if args.json else render_md([day], views, args, sources)
+            with open(p, "w") as f:
+                f.write(body)
+            print(p)
+        return 0
+    body = to_json(days_desc, views, args) if args.json else render_md(days_desc, views, args, sources)
+    if args.save or args.save_dir:
+        return save_mdnest(body, days_desc, args)
+    if args.out:
+        p = os.path.expanduser(args.out)
+        os.makedirs(os.path.dirname(os.path.abspath(p)), exist_ok=True)
+        with open(p, "w") as f:
+            f.write(body)
+        print(p)
+    else:
+        sys.stdout.write(body)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except BrokenPipeError:
+        sys.exit(0)

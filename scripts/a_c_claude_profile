@@ -13,20 +13,55 @@
 # for subscription logins, so the launcher keeps API-key auth out:
 #   - settings.json is a copy of ~/.claude/settings.json without the auth keys
 #     (apiKeyHelper, forceLogin*, and ANTHROPIC_* / Bedrock / Vertex env), rebuilt
-#     on every launch. Change settings in ~/.claude/settings.json, not in a profile.
+#     on every launch. Do not edit a profile's settings.json: it is overwritten.
+#   - Settings for one profile only go in <profile>/settings.profile.json. It is
+#     deep-merged on top of that copy on every launch and is never filtered, so an
+#     API key or base URL in its "env" is how a profile uses key auth. Arrays
+#     (e.g. permissions.allow) replace the main list rather than adding to it.
 #   - ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN, ANTHROPIC_BASE_URL and
 #     CLAUDE_CODE_OAUTH_TOKEN from your shell are cleared for the profile.
 #
 # Usage:
 #   a_c_claude_profile add <name>       create or refresh a profile and its command
+#   a_c_claude_profile add <name> --current
+#                                       name the original login without moving it
+#   a_c_claude_profile activate [name]  choose what 'claude' opens, or show the choice
+#   a_c_claude_profile auth <name>      subscription browser login for this profile
+#   a_c_claude_profile auth <name> --token [--output <file>]
+#                                       generate a portable token, not a local login
+#   a_c_claude_profile auth <name> --import-token [<file>]
+#                                       bind a token to this profile (hidden paste if no file)
+#   a_c_claude_profile export-token <name> <file>
+#                                       copy its portable token to a private file
+#   a_c_claude_profile token <name>     copy its portable token to the clipboard
+#   a_c_claude_profile config <name>    edit the profile's settings.profile.json
+#                                       in Vim, checked as JSON
+#   a_c_claude_profile config <name> env KEY=VALUE ...
+#                                       set env values for the profile (KEY= removes)
 #   a_c_claude_profile list             show profiles and their link state
 #   a_c_claude_profile usage            account, plan and usage limits of every profile
 #   a_c_claude_profile remove <name>    remove the command (keeps the folder)
 #   a_c_claude_profile remove <name> --purge   also delete the folder and its login
 #
 # `add` is safe to re-run: it links shared items that appeared in ~/.claude since.
-# On the first `add`, user-level MCP servers from ~/.claude.json are copied over.
-# Run the new command once and log in (/login) to finish.
+# MCP servers from ~/.claude.json (user-level, and per-project local ones) are
+# merged into the profile's .claude.json by `add` and on every launch, so a server
+# added to the main setup later shows up in every profile. Same name: main wins.
+# A server only the profile has is kept; one removed from main stays in profiles.
+# Run 'auth <name>' to sign in. Before the first activation, give the original
+# login an account-named command with 'add <name> --current'. If you skip that,
+# the first 'activate' names it claudeOriginal (A_CLAUDE_ORIGINAL_NAME) for you.
+# Its files and macOS Keychain entry stay where they are. Named commands never follow activation.
+# An explicit CLAUDE_CONFIG_DIR takes priority over the active default, so child
+# sessions keep their parent's account. Activation only affects new launches.
+#
+# --token uses setup-token and writes a mode-0600 token file, without printing
+# the token or changing the local login. Existing token files are never replaced.
+# Authorize the intended account in the browser; the name does not select it.
+# Use --output for another token, or export-token to copy the saved one. Supply
+# the token to Docker through a runtime secret as CLAUDE_CODE_OAUTH_TOKEN. Never
+# bake it into an image or commit it. Subscription limits are shared; token auth
+# does not support Remote Control or claude.ai connectors. See docs/claude-profiles.md.
 #
 # Usage limits come from the status line: Claude Code passes it .rate_limits on
 # every redraw, and the status line saves them to <config dir>/.usage-limits.json.
@@ -39,6 +74,9 @@
 # Environment:
 #   A_CLAUDE_PROFILES_DIR   where profile folders live (default ~/.claude-profiles)
 #   A_CLAUDE_PROFILE_BIN    where launchers go (default ~/.local/bin)
+#   A_CLAUDE_REAL_BIN       optional path to the installed Claude executable
+#   A_CLAUDE_ORIGINAL_NAME  name 'activate' gives an unnamed original sign-in
+#                           (default claudeOriginal)
 
 set -euo pipefail
 
@@ -47,13 +85,15 @@ main_dir="$HOME/.claude"
 profiles_dir="${A_CLAUDE_PROFILES_DIR:-$HOME/.claude-profiles}"
 bin_dir="${A_CLAUDE_PROFILE_BIN:-$HOME/.local/bin}"
 marker="# managed by a_c_claude_profile"
+default_original="${A_CLAUDE_ORIGINAL_NAME:-claudeOriginal}"
+script_dir="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 shared_items=(
   CLAUDE.md skills agents commands hooks output-styles plugins
   scripts statusline-command.sh aa-framework-hints.md keybindings.json
 )
 
-usage() { sed -n '2,/^$/{s/^# \{0,1\}//;p}' "$0"; }
+usage() { sed -n '2,/^$/{s/^# \{0,1\}//;p;}' "$0"; }
 die() { echo "$prog: $*" >&2; exit 1; }
 
 check_name() {
@@ -66,10 +106,283 @@ check_name() {
 settings_filter='del(.apiKeyHelper, .awsAuthRefresh, .awsCredentialExport, .forceLoginMethod, .forceLoginOrgUUID)
   | if .env then .env |= with_entries(select(.key | test("^(ANTHROPIC_|CLAUDE_CODE_OAUTH_TOKEN$|CLAUDE_CODE_USE_(BEDROCK|VERTEX)$|AWS_|CLOUD_ML_)") | not)) else . end'
 
-launcher_is_ours() { [ -f "$1" ] && grep -qF "$marker" "$1"; }
+# Main settings (filtered) with the profile's own settings.profile.json on top.
+# Either input may be /dev/null, which jq -s reads as no document.
+merge_expr="((.[0] // {}) | $settings_filter) * (.[1] // {})"
+
+# MCP servers from the main ~/.claude.json merged into a profile's .claude.json.
+# Run with jq -n --slurpfile p <profile> --slurpfile m <main>; a missing file is
+# /dev/null, which slurps to []. Only mcpServers keys change.
+# shellcheck disable=SC2016
+mcp_expr='($m[0] // {}) as $m | ($p[0] // {})
+  | .mcpServers = ((.mcpServers // {}) + ($m.mcpServers // {}))
+  | reduce (($m.projects // {}) | to_entries[] | select((.value.mcpServers // {}) | length > 0)) as $e (.;
+      .projects[$e.key].mcpServers = ((.projects[$e.key].mcpServers // {}) + $e.value.mcpServers))'
+
+# Merge the MCP servers the same way the launcher does on every start.
+sync_mcp() {
+  local dir="$1" main_src="$HOME/.claude.json" cur="$1/.claude.json" tmp
+  [ -f "$main_src" ] || return 0
+  [ -f "$cur" ] || cur=/dev/null
+  tmp="$(mktemp "$dir/.mcp.XXXXXX")"
+  jq -n --slurpfile p "$cur" --slurpfile m "$main_src" "$mcp_expr" >"$tmp" || { rm -f "$tmp"; echo "  warning: could not merge MCP servers" >&2; return 0; }
+  if [ -f "$dir/.claude.json" ] && cmp -s <(jq -S . "$dir/.claude.json") <(jq -S . "$tmp"); then
+    rm -f "$tmp"
+  else
+    mv -f "$tmp" "$dir/.claude.json"
+    echo "  merged MCP servers: $(jq -r '.mcpServers // {} | keys | join(", ")' "$dir/.claude.json")"
+  fi
+}
+
+# Claude Code shows its first-run screens, which end at a login prompt, until
+# .claude.json marks them done, even when a token is supplied. A token profile
+# has nothing to log in to, so mark them done before it starts.
+mark_onboarded() {
+  local file="$1/.claude.json" src tmp
+  src="$file"
+  [ -f "$src" ] || src=/dev/null
+  jq -e '.hasCompletedOnboarding == true' "$src" >/dev/null 2>&1 && return 0
+  tmp="$(mktemp "$1/.claude-json.XXXXXX")"
+  if jq -s '(.[0] // {}) | .hasCompletedOnboarding = true' "$src" >"$tmp"; then
+    mv -f "$tmp" "$file"
+  else
+    rm -f "$tmp"
+    echo "  warning: could not mark first-run setup done in $file" >&2
+  fi
+}
+
+# Rebuild <dir>/settings.json the same way the launcher does on every start.
+rebuild_settings() {
+  local dir="$1" main_src="$main_dir/settings.json" over="$1/settings.profile.json" tmp
+  [ -f "$main_src" ] || main_src=/dev/null
+  [ -f "$over" ] || over=/dev/null
+  tmp="$(mktemp "$dir/.settings.XXXXXX")"
+  if jq -s "$merge_expr" "$main_src" "$over" >"$tmp"; then
+    mv -f "$tmp" "$dir/settings.json"
+  else
+    rm -f "$tmp"
+    die "could not rebuild settings (is settings.profile.json valid JSON?)"
+  fi
+}
+
+launcher_is_ours() {
+  local signature
+  [ -f "$1" ] || return 1
+  IFS= read -r -n 2 signature <"$1" || return 1
+  [ "$signature" = '#!' ] && grep -qF "$marker" "$1"
+}
+
+profile_dir() {
+  check_name "$1"
+  [ -d "$profiles_dir/$1" ] || die "no profile '$1' (create it with: $prog add $1)"
+  if [ -f "$profiles_dir/$1/.original" ]; then printf '%s\n' "$main_dir"
+  else printf '%s\n' "$profiles_dir/$1"; fi
+}
+
+# The dispatcher is on PATH ahead of the vendor binary. Skip our own launchers,
+# including symlinks to them, without moving or pinning the installed binary.
+real_claude() {
+  local candidate
+  if [ -n "${A_CLAUDE_REAL_BIN:-}" ]; then
+    if [ ! -x "$A_CLAUDE_REAL_BIN" ] || [ "$A_CLAUDE_REAL_BIN" -ef "$script_dir/claude" ] \
+      || launcher_is_ours "$A_CLAUDE_REAL_BIN"; then
+      die "A_CLAUDE_REAL_BIN must point to the installed Claude executable"
+    fi
+    printf '%s\n' "$A_CLAUDE_REAL_BIN"
+    return
+  fi
+  while IFS= read -r candidate; do
+    [ -x "$candidate" ] || continue
+    [ "$candidate" -ef "$script_dir/claude" ] && continue
+    launcher_is_ours "$candidate" && continue
+    printf '%s\n' "$candidate"
+    return
+  done < <(type -a -p claude 2>/dev/null || true)
+  die "cannot find the installed Claude executable on PATH (or set A_CLAUDE_REAL_BIN)"
+}
+
+write_launcher() {
+  local name="$1" launcher="$bin_dir/$1" tmp
+  tmp="$(mktemp "$bin_dir/.claude-profile.XXXXXX")"
+  {
+    printf '#!/bin/bash\n%s\n' "$marker"
+    printf 'export A_CLAUDE_PROFILES_DIR=%q\n' "$profiles_dir"
+    printf 'export A_CLAUDE_PROFILE_BIN=%q\n' "$bin_dir"
+    printf 'exec /bin/bash %q _run %q "$@"\n' "$script_dir/a_c_claude_profile" "$name"
+  } >"$tmp"
+  chmod 700 "$tmp"
+  mv -f "$tmp" "$launcher"
+}
+
+# Route after rebuilding the profile settings, without re-entering the dispatcher.
+exec_native() {
+  export A_CLAUDE_MODEL_ROUTE_BIN="$1"
+  shift
+  command -v python3 >/dev/null || die "needs python3 (mise use -g python@latest)"
+  exec python3 -I "$script_dir/a_s_claude_model_route" "$@"
+}
+
+run_profile() {
+  local name="$1" dir native
+  shift
+  dir="$(profile_dir "$name")"
+  native="$(real_claude)"
+  if [ -n "${A_CLAUDE_ROUTED_SUBAGENT_MODEL:-}" ] \
+    && [ "${CLAUDE_CODE_SUBAGENT_MODEL:-}" = "$A_CLAUDE_ROUTED_SUBAGENT_MODEL" ] \
+    && [ "${CLAUDE_CODE_SUBAGENT_MODEL_FORCE:-}" = 1 ]; then
+    unset CLAUDE_CODE_SUBAGENT_MODEL CLAUDE_CODE_SUBAGENT_MODEL_FORCE
+  fi
+  unset A_CLAUDE_ROUTED_SUBAGENT_MODEL
+  if [ "$dir" = "$main_dir" ]; then
+    # Setting CLAUDE_CONFIG_DIR even to ~/.claude selects a different Keychain
+    # entry. Preserve the original unset environment and ~/.claude.json path.
+    unset CLAUDE_CONFIG_DIR
+    unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL CLAUDE_CODE_OAUTH_TOKEN
+    export A_CLAUDE_PROFILE_ORIGINAL=1
+  else
+    unset A_CLAUDE_PROFILE_ORIGINAL
+    command -v jq >/dev/null || die "needs jq (mise use -g jq@latest)"
+    rebuild_settings "$dir"
+    sync_mcp "$dir" >&2
+    export CLAUDE_CONFIG_DIR="$dir"
+    unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL CLAUDE_CODE_OAUTH_TOKEN
+    if [ -e "$dir/.login-token" ] || [ -L "$dir/.login-token" ]; then
+      # An explicit browser login replaces token authentication only after success.
+      if [ "${1:-}" = auth ] && [ "${2:-}" = login ]; then
+        "$native" "$@" || return $?
+        rm -f "$dir/.login-token"
+        return 0
+      fi
+      mark_onboarded "$dir"
+      command -v python3 >/dev/null || die "needs python3 (mise use -g python@latest)"
+      export A_CLAUDE_MODEL_ROUTE_BIN="$native"
+      exec python3 -I "$script_dir/a_s_claude_profile_token.py" run "$dir/.login-token" \
+        python3 -I "$script_dir/a_s_claude_model_route" "$@"
+    fi
+  fi
+  exec_native "$native" "$@"
+}
+
+run_default() {
+  local name native
+  # Existing launchers and explicitly selected profiles keep their account.
+  if [ -n "${CLAUDE_CONFIG_DIR:-}" ]; then
+    unset A_CLAUDE_PROFILE_ORIGINAL
+    name="${CLAUDE_CONFIG_DIR##*/}"
+    # Task launchers carry the config path but never serialize the parent's token.
+    if [ "$CLAUDE_CONFIG_DIR" = "$profiles_dir/$name" ] \
+      && { [ -e "$CLAUDE_CONFIG_DIR/.login-token" ] || [ -L "$CLAUDE_CONFIG_DIR/.login-token" ]; }; then
+      run_profile "$name" "$@"
+      return
+    fi
+    native="$(real_claude)"
+    exec_native "$native" "$@"
+  fi
+  if [ "${A_CLAUDE_PROFILE_ORIGINAL:-}" = 1 ] || [ ! -f "$profiles_dir/.active" ]; then
+    export A_CLAUDE_PROFILE_ORIGINAL=1
+    native="$(real_claude)"
+    exec_native "$native" "$@"
+  fi
+  IFS= read -r name <"$profiles_dir/.active" || die "cannot read the active profile"
+  run_profile "$name" "$@"
+}
+
+cmd_activate() {
+  local name="${1:-}" original found=0 tmp current
+  if [ -z "$name" ]; then
+    if [ -f "$profiles_dir/.active" ]; then
+      IFS= read -r name <"$profiles_dir/.active" || die "cannot read the active profile"
+      profile_dir "$name" >/dev/null
+      printf 'claude -> %s\n' "$name"
+    else
+      echo 'claude -> original sign-in (no active named profile)'
+    fi
+    return
+  fi
+  profile_dir "$name" >/dev/null
+  for original in "$profiles_dir"/*/.original; do
+    [ -f "$original" ] && found=1
+  done
+  current="$(command -v claude || true)"
+  [ -n "$current" ] && [ "$current" -ef "$script_dir/claude" ] \
+    || die "put $script_dir before the installed Claude directory on PATH, then retry"
+  real_claude >/dev/null
+  if [ "$found" -eq 0 ]; then
+    # Keep the login we are switching away from reachable under a fixed name.
+    if [ -d "$profiles_dir/$default_original" ] || command -v "$default_original" >/dev/null 2>&1; then
+      die "name the original sign-in first: $prog add <account-command> --current ('$default_original' is taken)"
+    fi
+    echo "The original sign-in had no name, so it is now: $default_original"
+    cmd_add "$default_original" --current
+  fi
+  tmp="$(mktemp "$profiles_dir/.active.XXXXXX")"
+  printf '%s\n' "$name" >"$tmp"
+  mv -f "$tmp" "$profiles_dir/.active"
+  printf 'claude -> %s (new launches only)\n' "$name"
+}
+
+cmd_auth() {
+  local name="$1" mode="${2:-}" output dir
+  dir="$(profile_dir "$name")"
+  case "$mode" in
+    '')
+      bash "$script_dir/a_c_claude_profile" _run "$name" auth login --claudeai
+      bash "$script_dir/a_c_claude_profile" _run "$name" auth status
+      ;;
+    --token)
+      shift 2
+      output="$profiles_dir/$name/.portable-token"
+      if [ "$#" -gt 0 ]; then
+        [ "$#" -eq 2 ] && [ "$1" = --output ] || die "usage: $prog auth <name> --token [--output <file>]"
+        output="$2"
+      fi
+      echo "Authorize the account for $name in the browser. This does not change its local login."
+      command -v python3 >/dev/null || die "needs python3 (mise use -g python@latest)"
+      python3 -I "$script_dir/a_s_claude_profile_token.py" generate "$output" \
+        /bin/bash "$script_dir/a_c_claude_profile" _run "$name" setup-token
+      ;;
+    --import-token)
+      [ "$#" -le 3 ] || die "usage: $prog auth <name> --import-token [<file>]"
+      [ "$dir" != "$main_dir" ] || die "cannot replace the original sign-in with an imported token; create an independent profile"
+      command -v python3 >/dev/null || die "needs python3 (mise use -g python@latest)"
+      if [ "$#" -eq 3 ]; then
+        python3 -I "$script_dir/a_s_claude_profile_token.py" export "$3" "$dir/.login-token"
+      else
+        python3 -I "$script_dir/a_s_claude_profile_token.py" paste "$dir/.login-token"
+      fi
+      echo "Ready: $name uses its imported token. Other profiles and the active default are unchanged."
+      ;;
+    *) die "usage: $prog auth <name> [--token [--output <file>] | --import-token [<file>]]" ;;
+  esac
+}
+
+# The token a profile hands out: its imported login token, else its generated one.
+saved_token() {
+  profile_dir "$1" >/dev/null
+  if [ -e "$profiles_dir/$1/.login-token" ] || [ -L "$profiles_dir/$1/.login-token" ]; then
+    printf '%s\n' "$profiles_dir/$1/.login-token"
+  else
+    printf '%s\n' "$profiles_dir/$1/.portable-token"
+  fi
+}
+
+cmd_export_token() {
+  local source
+  source="$(saved_token "$1")"
+  command -v python3 >/dev/null || die "needs python3 (mise use -g python@latest)"
+  python3 -I "$script_dir/a_s_claude_profile_token.py" export "$source" "$2"
+}
+
+cmd_copy_token() {
+  local source
+  source="$(saved_token "$1")"
+  [ -e "$source" ] || [ -L "$source" ] || die "no saved token for '$1' (create one with: $prog auth $1 --token)"
+  command -v python3 >/dev/null || die "needs python3 (mise use -g python@latest)"
+  python3 -I "$script_dir/a_s_claude_profile_token.py" copy "$source"
+}
 
 cmd_add() {
-  local name="$1" dir="$profiles_dir/$1" launcher="$bin_dir/$1" item existing
+  local name="$1" dir="$profiles_dir/$1" launcher="$bin_dir/$1" item existing original
   check_name "$name"
   [ -d "$main_dir" ] || die "no $main_dir to share from"
 
@@ -81,7 +394,22 @@ cmd_add() {
     [ -z "$existing" ] || die "'$name' already runs $existing"
   fi
 
-  mkdir -p "$dir" "$bin_dir"
+  if [ "${2:-}" = --current ]; then
+    if [ -d "$dir" ] && [ ! -f "$dir/.original" ]; then
+      die "'$name' already has its own profile; choose an unused name for the original sign-in"
+    fi
+    for original in "$profiles_dir"/*/.original; do
+      [ ! -f "$original" ] || [ "$original" = "$dir/.original" ] \
+        || die "the original sign-in already has a name: $(basename "$(dirname "$original")")"
+    done
+    (umask 077; mkdir -p "$dir" "$bin_dir"; : >"$dir/.original")
+  fi
+  (umask 077; mkdir -p "$dir" "$bin_dir")
+  if [ -f "$dir/.original" ]; then
+    write_launcher "$name"
+    echo "Ready: $name opens the original sign-in. No credentials or history moved."
+    return
+  fi
   for item in "${shared_items[@]}"; do
     [ -e "$main_dir/$item" ] || continue
     if [ -L "$dir/$item" ]; then
@@ -100,35 +428,68 @@ cmd_add() {
     echo "  settings.json is now a filtered copy (was a link)"
   fi
 
-  if [ ! -e "$dir/.claude.json" ] && [ -f "$HOME/.claude.json" ]; then
-    node -e '
-      const fs = require("fs");
-      const src = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
-      const out = src.mcpServers ? { mcpServers: src.mcpServers } : {};
-      fs.writeFileSync(process.argv[2], JSON.stringify(out, null, 2), { mode: 0o600 });
-      console.log("  copied MCP servers: " + (Object.keys(out.mcpServers || {}).join(", ") || "none"));
-    ' "$HOME/.claude.json" "$dir/.claude.json"
-  fi
+  sync_mcp "$dir"
 
-  {
-    echo '#!/bin/sh'
-    echo "$marker"
-    echo "export CLAUDE_CONFIG_DIR=\"$dir\""
-    echo 'unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL CLAUDE_CODE_OAUTH_TOKEN'
-    echo "main=\"$main_dir/settings.json\""
-    echo 'if [ -f "$main" ]; then'
-    echo "  jq '$settings_filter' \"\$main\" >\"\$CLAUDE_CONFIG_DIR/settings.json.tmp\" &&"
-    echo '    mv -f "$CLAUDE_CONFIG_DIR/settings.json.tmp" "$CLAUDE_CONFIG_DIR/settings.json"'
-    echo 'fi'
-    echo 'exec claude "$@"'
-  } >"$launcher"
-  chmod +x "$launcher"
+  write_launcher "$name"
+  if [ ! -e "$dir/settings.profile.json" ]; then
+    (umask 077; echo '{ "env": {} }' >"$dir/settings.profile.json")
+    echo "  created settings.profile.json (settings for this profile only)"
+  fi
   # Build the settings copy now too, so `claude auth status` sees it before first launch.
-  [ ! -f "$main_dir/settings.json" ] || jq "$settings_filter" "$main_dir/settings.json" >"$dir/settings.json"
+  rebuild_settings "$dir"
 
   echo "Ready: run '$name' and log in with /login on first start."
   echo "  config: $dir"
   echo "  command: $launcher"
+}
+
+cmd_config() {
+  local name="$1" dir file tmp kv key val
+  shift
+  dir="$(profile_dir "$name")"
+  command -v jq >/dev/null || die "needs jq (mise use -g jq@latest)"
+  file="$dir/settings.profile.json"
+  [ "$dir" != "$main_dir" ] || file="$main_dir/settings.json"
+  [ -e "$file" ] || (umask 077; echo '{ "env": {} }' >"$file")
+  tmp="$(mktemp "${TMPDIR:-/tmp}/settings.profile.XXXXXX.json")"
+  config_tmp="$tmp"
+  trap 'rm -f "$config_tmp" "$config_tmp.new"' EXIT
+  cp "$file" "$tmp"
+
+  if [ "${1:-}" = "env" ]; then
+    shift
+    [ $# -gt 0 ] || die "usage: $prog config <name> env KEY=VALUE ..."
+    for kv in "$@"; do
+      [[ "$kv" == *=* ]] || die "'$kv' is not KEY=VALUE"
+      key="${kv%%=*}" val="${kv#*=}"
+      [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || die "invalid env name '$key'"
+      if [ -z "$val" ]; then
+        jq --arg k "$key" 'if .env then .env |= del(.[$k]) else . end' "$tmp" >"$tmp.new"
+        echo "  removed env $key"
+      else
+        jq --arg k "$key" --arg v "$val" '.env[$k] = $v' "$tmp" >"$tmp.new"
+        echo "  set env $key"
+      fi
+      mv -f "$tmp.new" "$tmp"
+    done
+  elif [ $# -gt 0 ]; then
+    die "unknown config option '$1' (try: $prog config $name, or $prog config $name env KEY=VALUE)"
+  else
+    command -v vim >/dev/null || die "needs vim (mise use -g vim@latest)"
+    while :; do
+      vim "$tmp"
+      jq -e 'type == "object"' "$tmp" >/dev/null 2>&1 && break
+      echo "That is not a valid JSON object." >&2
+      read -r -p "Edit again? [Y/n] " key </dev/tty || key=n
+      case "$key" in n | N) die "no changes saved" ;; esac
+    done
+  fi
+
+  if cmp -s "$tmp" "$file"; then echo "No changes."; return; fi
+  (umask 077; cat "$tmp" >"$file")
+  [ "$dir" = "$main_dir" ] || rebuild_settings "$dir"
+  echo "Saved $file"
+  echo "Restart '$name' to use it."
 }
 
 cmd_list() {
@@ -138,11 +499,20 @@ cmd_list() {
     [ -d "$dir" ] || continue
     name="$(basename "$dir")"
     if launcher_is_ours "$bin_dir/$name"; then state="command ok"; else state="no command"; fi
-    [ -f "$dir/.credentials.json" ] && state="$state, logged in" || state="$state, not logged in"
+    if [ -f "$dir/.original" ]; then state="$state, original sign-in (files unchanged)"
+    elif [ -e "$dir/.login-token" ] || [ -L "$dir/.login-token" ]; then state="$state, imported token configured"
+    elif [ -f "$dir/.credentials.json" ]; then state="$state, saved login file"
+    else state="$state, login may be in Keychain (use $name auth status)"; fi
+    [ ! -f "$dir/.portable-token" ] || state="$state, portable token saved"
+    if [ -f "$profiles_dir/.active" ] && [ "$(<"$profiles_dir/.active")" = "$name" ]; then
+      state="$state, active as claude"
+    fi
     local missing=()
-    for item in "${shared_items[@]}"; do
-      [ -e "$main_dir/$item" ] && [ ! -e "$dir/$item" ] && missing+=("$item")
-    done
+    if [ ! -f "$dir/.original" ]; then
+      for item in "${shared_items[@]}"; do
+        [ -e "$main_dir/$item" ] && [ ! -e "$dir/$item" ] && missing+=("$item")
+      done
+    fi
     [ ${#missing[@]} -eq 0 ] || state="$state, not linked: ${missing[*]} (re-run add)"
     echo "$name: $state"
   done
@@ -156,11 +526,12 @@ fmt_time() {
 }
 
 usage_row() {
-  local label="$1" dir="$2" auth who cache line age
+  local label="$1" dir="$2" auth who cache line age native
+  native="$(real_claude)"
   if [ "$dir" = "$main_dir" ]; then
-    auth="$(env -u CLAUDE_CONFIG_DIR claude auth status --json 2>/dev/null || true)"
+    auth="$(env -u CLAUDE_CONFIG_DIR "$native" auth status --json 2>/dev/null || true)"
   else
-    auth="$(CLAUDE_CONFIG_DIR="$dir" claude auth status --json 2>/dev/null || true)"
+    auth="$(bash "$script_dir/a_c_claude_profile" _run "$label" auth status --json 2>/dev/null || true)"
   fi
   who="$(printf '%s' "$auth" | jq -r 'if .loggedIn then "\(.email // "?") (\(.subscriptionType // .authMethod // "?"))" else "not logged in" end' 2>/dev/null || echo "unknown")"
   echo "$label: $who"
@@ -180,19 +551,26 @@ usage_row() {
 }
 
 cmd_usage() {
-  local dir
+  local dir original=0
   command -v jq >/dev/null || die "usage needs jq"
-  usage_row "claude" "$main_dir"
+  for dir in "$profiles_dir"/*/.original; do [ ! -f "$dir" ] || original=1; done
+  [ "$original" -eq 1 ] || usage_row "claude (original)" "$main_dir"
   [ -d "$profiles_dir" ] || return 0
   for dir in "$profiles_dir"/*/; do
     [ -d "$dir" ] || continue
-    usage_row "$(basename "$dir")" "${dir%/}"
+    usage_row "$(basename "$dir")" "$(profile_dir "$(basename "$dir")")"
   done
 }
 
 cmd_remove() {
   local name="$1" purge="${2:-}" launcher="$bin_dir/$1"
   check_name "$name"
+  if [ -f "$profiles_dir/.active" ] && [ "$(<"$profiles_dir/.active")" = "$name" ]; then
+    die "'$name' is active as claude; activate another profile before removing it"
+  fi
+  if [ "$purge" = --purge ] && [ -f "$profiles_dir/$name/.original" ]; then
+    die "cannot purge the original sign-in; its credentials and history are kept in $main_dir"
+  fi
   if launcher_is_ours "$launcher"; then rm -f "$launcher"; echo "removed $launcher"; fi
   if [ "$purge" = "--purge" ]; then
     [ -d "$profiles_dir/$name" ] && rm -rf "${profiles_dir:?}/$name" && echo "deleted $profiles_dir/$name"
@@ -202,10 +580,25 @@ cmd_remove() {
 }
 
 case "${1:-}" in
-  add) [ $# -eq 2 ] || die "usage: $prog add <name>"; cmd_add "$2" ;;
-  list) cmd_list ;;
-  usage) cmd_usage ;;
-  remove) [ $# -ge 2 ] || die "usage: $prog remove <name> [--purge]"; cmd_remove "$2" "${3:-}" ;;
+  add)
+    { [ $# -eq 2 ] || { [ $# -eq 3 ] && [ "$3" = --current ]; }; } || die "usage: $prog add <name> [--current]"
+    cmd_add "$2" "${3:-}" ;;
+  activate) [ $# -le 2 ] || die "usage: $prog activate [name]"; cmd_activate "${2:-}" ;;
+  auth)
+    [ $# -ge 2 ] || die "usage: $prog auth <name> [--token [--output <file>] | --import-token [<file>]]"
+    { [ $# -eq 2 ] || [ "${3:-}" = --token ] || [ "${3:-}" = --import-token ]; } \
+      || die "usage: $prog auth <name> [--token [--output <file>] | --import-token [<file>]]"
+    shift; cmd_auth "$@" ;;
+  export-token) [ $# -eq 3 ] || die "usage: $prog export-token <name> <file>"; cmd_export_token "$2" "$3" ;;
+  token) [ $# -eq 2 ] || die "usage: $prog token <name>"; cmd_copy_token "$2" ;;
+  config) [ $# -ge 2 ] || die "usage: $prog config <name> [env KEY=VALUE ...]"; shift; cmd_config "$@" ;;
+  list) [ $# -eq 1 ] || die "usage: $prog list"; cmd_list ;;
+  usage) [ $# -eq 1 ] || die "usage: $prog usage"; cmd_usage ;;
+  remove)
+    { [ $# -eq 2 ] || { [ $# -eq 3 ] && [ "$3" = --purge ]; }; } || die "usage: $prog remove <name> [--purge]"
+    cmd_remove "$2" "${3:-}" ;;
+  _run) [ $# -ge 2 ] || die "missing profile name"; shift; run_profile "$@" ;;
+  _default) shift; run_default "$@" ;;
   -h | --help | "") usage ;;
   *) die "unknown command '$1' (try --help)" ;;
 esac

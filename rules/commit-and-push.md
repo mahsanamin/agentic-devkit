@@ -13,6 +13,12 @@ integration branches (`staging`, `develop`, `release/*`, `story/*`, an epic bran
 is not a reason to stop. Never report a task as done while a commit sits unpushed: if a gate below
 stopped the push, name the gate and give the one-line command.
 
+**Edits left uncommitted count as unfinished too.** In a repo that takes commits on the default
+branch (the toolkit, overlay, and brain repos), never end a turn with modified files sitting in the
+working tree: commit and push them as part of the same turn. Changes left behind block the next
+`git pull` on every machine and get mixed into someone else's commit. Before ending a turn in such
+a repo, run `git status` and clear it.
+
 ## The hard gates (these, and nothing else, stop a push)
 
 - **Never commit or push on the default branch**, except in a repo that declares itself

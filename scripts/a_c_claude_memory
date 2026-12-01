@@ -323,7 +323,7 @@ render_region() {
     echo ""
     echo "When a session produces something durable - a correction, a preference, a decision, a"
     echo "repo or person the agent did not know - write it back with \`a_sk_teach_claude\`, which"
-    echo "writes through \`a_sag_mdnest_writer\` when the brain is served by mdnest."
+    echo "writes with the mdnest CLI when the brain is served by mdnest (see \`mdnest docs agents\`)."
   fi
 
   echo "$END_MARK"
