@@ -93,14 +93,13 @@ a_c_agents --provider gemini-cli install
 | `a_sag_searcher` | haiku (sonnet on escalation) | **The default search tier.** Any ordinary "find it / grep it / where is it / look it up" ask, answered as conclusion plus `file:line` citations, so retrieval never runs on the session's expensive model. Escalates to sonnet by returning `ESCALATE: sonnet` when the ask needs judgment, not retrieval. Read-only |
 | `a_sag_claude_session_finder` | haiku | Find a Claude Code session on this machine (live or closed) from a rough description; return the exact `claude --resume` command. Read-only |
 | `a_sag_confluence_finder` | haiku | Search one project's Confluence space and return the matching pages with links. Read-only |
-| `a_sag_jira` | haiku | Do Jira work in a cheap, disposable context: fetch issues, run JQL, and (only when asked) create/comment/transition/assign/link. Keeps noisy Atlassian MCP calls off the main context. Read by default |
+| `a_sag_jira` | haiku | Do Jira work in a cheap, disposable context: fetch issues, run JQL, and (only when asked) create/comment/transition/assign/link. Uses the `acli` CLI only, never MCP. Read by default |
 | `a_sag_slack_reader` | sonnet | Read Slack in a cheap context: channels, threads, search, canvases. Read-only, never posts |
 | `a_sag_slack_writer` | sonnet | Write to Slack: drafts by default, sends or schedules only on an explicit instruction |
 
 ### Notes / external writing
 | Agent | Model | Role |
 |-------|-------|------|
-| `a_sag_mdnest_writer` | haiku | Safe scribe for mdnest: store caller-authored markdown without corrupting code fences or Mermaid, then verify the saved note. Rules in `rules/mdnest.md` |
 | `a_sag_routine_logger` | haiku | Run-visibility logger: a routine (`a_r_*`/`a_r_l_*`) calls it ONCE at the end of a run to append one dated line (when + a one-line summary) to that routine's monthly log in mdnest (`MyAutomations/ClaudeRoutines/<routine>/logs/<YYYY-MM>.md`), then verify it landed. Best-effort; no-ops if mdnest is unavailable |
 
 ## How these chain

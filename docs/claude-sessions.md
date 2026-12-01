@@ -224,3 +224,42 @@ folder can collapse into one row.
 The dashboard shows the prompt text of each session (the "doing" column). When served
 with `--tailscale`, anyone on your tailnet who opens the URL can read it. That is your
 own devices, but keep it in mind.
+
+## Day-by-day activity report (`a_c_ai_sessions_report`)
+
+A separate command builds a raw, day-by-day report of what Claude Code and Codex
+sessions did on this machine, for feeding to an LLM that writes the polished
+summary. It reads the transcripts on disk, so closed sessions count too.
+
+```bash
+a_c_ai_sessions_report                         # last 3 days, newest day first
+a_c_ai_sessions_report 2026-11-24              # one day
+a_c_ai_sessions_report --from 2026-11-01 --to 2026-11-07
+a_c_ai_sessions_report --days 7 --out ~/ai-week.md
+a_c_ai_sessions_report --out-dir ~/ai-days     # one <date>.md per day
+a_c_ai_sessions_report --tool codex --json     # Codex only, as JSON
+```
+
+Each day gets its own `## YYYY-MM-DD` section with a short summary (sessions,
+prompts, repos, ticket keys, PR links), then one block per session: title, repo,
+branch, active hours, model, the prompts typed that day with times, the agent's
+last reply to each, tools used, files changed, and notable commands such as
+commits, pushes and PR creation. A session that ran across several days appears
+under each day with only that day's prompts.
+
+To keep one report per machine where any session can read them all, save it to mdnest:
+
+```bash
+a_c_ai_sessions_report --save --days 7   # replaces <dir>/<machine>/status.md
+```
+
+`<dir>` is `STATUS_DATA_MDNEST_DIR` from the root config (exported as
+`A_STATUS_DATA_MDNEST_DIR`), and `<machine>` is `MACHINE_NAME`. `--save-dir` and
+`--machine` override them. Run it on each machine, and a session on any one of them can
+read every machine's `status.md`. The file is sent in chunks, because the mdnest CLI
+cannot pass more than about 128 KB in one call.
+
+Sources: `~/.claude/projects` (plus `$CLAUDE_CONFIG_DIR` and every
+`~/.claude-profiles/*`), and `~/.codex/sessions`. Codex sub-agent threads are left
+out unless you pass `--include-subagents`. Strings that look like secrets are
+masked by default (`--no-redact` keeps them). Run `--help` for every option.

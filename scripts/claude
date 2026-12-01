@@ -1,0 +1,6 @@
+#!/bin/bash
+# managed by a_c_claude_profile
+# Keep the vendor executable intact; only an activated default changes routing.
+set -euo pipefail
+base="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+exec /bin/bash "$base/a_c_claude_profile" _default "$@"

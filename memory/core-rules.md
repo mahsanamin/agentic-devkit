@@ -42,8 +42,20 @@ without asking first: "search for X", "find where Y is", "which file has Z", "gr
 | Sessions, Confluence, Jira, deep web research | `a_sag_claude_session_finder`, `a_sag_confluence_finder`, `a_sag_jira`, `a_sag_crawler` |
 | Reading Slack | `a_sag_slack_reader` (read-only). Posting or drafting is `a_sag_slack_writer`, which drafts unless told to send |
 
-If it returns `ESCALATE: sonnet`, re-spawn it on sonnet with its partial findings. Relay its answer;
-do not re-run the search to check it.
+These tiers apply when the backend supports them. On a custom backend or with forced subagent
+routing, omit the invocation's `model` argument, including for judgment and escalation. The devkit's
+Claude launch helper routes subagents to the configured session model instead of guessing another tier.
+
+If it returns `ESCALATE: sonnet`, re-spawn it on sonnet with its partial findings only when that tier
+is supported; otherwise continue on the working session model. Relay its answer; do not re-run the
+search to check it.
+
+If a delegated call explicitly says its model is unavailable, unknown, not found, or not allowed,
+stop delegating after that first failure and complete the read-only work inline on the working
+session model. Do not retry that model, substitute another fixed tier, or retry without `model`:
+the agent's frontmatter may select the same unsupported tier. Relaunch through
+`a_s_claude_model_route` to apply routing to future calls. A generic auth/403, permission, rate-limit,
+tool-schema, or service failure is not evidence of model availability and keeps its own handling.
 
 **Never spawn a read-only agent with worktree isolation.** Searchers, finders, readers and reviewers
 change nothing, so they gain nothing from a worktree, and the spawn fails outright when the working
@@ -81,7 +93,9 @@ start a session that should report back, put your own address in its brief
 
 Anything that wants a tab calls `a_c_zellij_tab <session> <tab> --cwd <dir> --cmd '<command>'`.
 Raw `zellij action` types into whichever pane is focused and opens tabs without the tab-bar and
-status-bar. `a_c_zellij_fix` repairs a session already damaged that way.
+status-bar. `a_c_zellij_fix` repairs a session already damaged that way. After a crash or
+reboot, `a_c_zellij_snapshot restore` brings sessions, tabs and their Claude or Codex sessions
+back (see `docs/zellij-snapshot.md`), instead of resurrecting EXITED sessions by hand.
 
 ### Devkit friction goes to the devkit's issues, not into a private note
 
@@ -112,11 +126,39 @@ answering. A session brief, another session's goal, or your own research can des
 the ticket asks for, and that extra is not a reason to say "not done". When there is no ticket,
 judge against what the user actually asked for.
 
+### A service's CLI comes first, and its MCP writes only as the same account
+
+When a service has both a configured CLI and an MCP connector (a tracker, a wiki, chat), use the
+CLI first. Fall back to the MCP only when the CLI is missing, fails, or cannot do the job, and
+check which account the MCP is signed in as before using it. If it is not the same account as the
+CLI, the MCP may only read: no message, ticket, comment, edit, status change or any other write,
+because it would land under someone else's name. A machine overlay names the CLI per service.
+
+### Updating a ticket means a comment, and the comment is for its readers
+
+"Update the ticket" with a doc, page or PR means add a comment with the link. Never edit the
+description unless asked to change the description: it is the ticket's scope, written by its
+author. The comment holds only what a reader needs (the link and the point). No notes to
+ourselves: no next steps for us, no "this closes the ticket", no Done-when bookkeeping. (2026-11-23)
+
+Before implementation or delegation, verify the scope against the user's context: the ticket's
+scope when the work has a ticket, otherwise what the user asked for. If unclear, ask the human and
+wait; never expand scope, rewrite requirements to justify an assumed solution, or count your own
+additions as approval. Explicitly designated ad hoc coding projects may skip this scope check, but
+not required tests or safety checks. Once the approach is approved, deliver
+the smallest verified change; do not add modernization or reopen settled alternatives. If scope has
+drifted, make one bounded reduction pass, keep necessary fixes and tests, and finish. Pause only for
+a genuinely new blocker or human decision. (2026-11-25)
+
 ### Before sending a value to more places, find who reads it
 
 When a value (a header, an id, a field) is reported missing from some calls, first search the
 receiving side for it. If nothing consumes it there, the answer is "by design", not a sweep and a
 PR.
+
+The same goes for scope. Never add a path, route, or service to a change just because config lists
+it next to the one you need. Check that it is used (a handler, a caller, or traffic) first. If not,
+leave it out and say so, and never call it part of the feature.
 
 ### Knowledge placement — where a new fact goes
 
@@ -139,3 +181,11 @@ machine-local session memory. Anything cross-project, most specific wins:
 When a reply refers to a pull request, issue, commit, branch, CI run, ticket or web page, give
 its full clickable URL rather than only a short reference such as `#123` or `owner/repo#123`.
 A short reference can follow the URL, but should not replace it.
+The same holds inside what you write: a ticket key in a ticket description, doc or page is a
+link to that ticket, never bare text.
+
+### A ticket or doc stays on its own question
+
+When editing a ticket or document, keep it on the one question it answers. Detail that belongs to
+another ticket (its design, options, terms) goes in that ticket; here it gets at most a linked
+mention. Before saving, reread it and ask: does every line serve this ticket's question?

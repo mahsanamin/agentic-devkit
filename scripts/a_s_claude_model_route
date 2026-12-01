@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+"""Launch Claude with session-model subagents on custom backends (no API probes).
+
+Usage: a_s_claude_model_route [claude arguments...]
+Native routes and explicit CLAUDE_CODE_SUBAGENT_MODEL[_FORCE] settings are kept.
+This helper changes only the child process environment, never settings or auth.
+"""
+
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import sys
+from urllib.parse import urlsplit
+
+
+ROUTING_KEYS = (
+    "ANTHROPIC_MODEL", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_SUBAGENT_MODEL",
+    "CLAUDE_CODE_SUBAGENT_MODEL_FORCE",
+)
+
+
+def read_settings(path):
+    # Claude owns validation. Leave a malformed file for Claude to report, without
+    # printing its potentially private contents or masking it with a routing error.
+    try:
+        value = json.loads(path.read_text())
+        return value if isinstance(value, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def launch_settings(args, environ, cwd):
+    """Read only routing fields; Claude still loads all permissions/auth itself."""
+    model_arg = None
+    extra_settings = []
+    sources = {"user", "project", "local"}
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--":
+            break
+        key, sep, value = arg.partition("=")
+        if key in ("--model", "--settings", "--setting-sources"):
+            if not sep:
+                i += 1
+                if i >= len(args):
+                    break  # Claude reports a missing flag value.
+                value = args[i]
+            if key == "--model":
+                model_arg = value
+            elif key == "--settings":
+                extra_settings.append(value)
+            else:
+                sources = set(value.split(","))
+        i += 1
+
+    config = Path(environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+    # Project settings belong to the nearest repository, or the working directory
+    # outside git. Worktrees have a .git file rather than a .git directory.
+    project = next((p for p in (cwd, *cwd.parents) if (p / ".git").exists()), cwd)
+    paths = []
+    if "user" in sources:
+        paths.append(config / "settings.json")
+    if "project" in sources:
+        paths.append(project / ".claude" / "settings.json")
+    if "local" in sources:
+        paths.append(project / ".claude" / "settings.local.json")
+    layers = [read_settings(p) for p in paths]
+    for value in extra_settings:
+        if value.lstrip().startswith("{"):
+            try:
+                layers.append(json.loads(value))
+            except ValueError:
+                pass
+        else:
+            layers.append(read_settings(cwd / value))
+
+    effective_env = dict(environ)
+    settings_model = None
+    for layer in layers:
+        if not isinstance(layer, dict):
+            continue
+        if isinstance(layer.get("env"), dict):
+            effective_env.update({k: v for k, v in layer["env"].items()
+                                  if k in ROUTING_KEYS and isinstance(v, str)})
+        if isinstance(layer.get("model"), str):
+            settings_model = layer["model"]
+    model = model_arg or effective_env.get("ANTHROPIC_MODEL") or settings_model
+    return effective_env, model
+
+
+def native_model(model):
+    # These are namespaces/aliases, not a guessed list of available model IDs.
+    return not model or bool(re.fullmatch(
+        r"(?:default|opusplan|(?:haiku|sonnet|opus|fable|mythos)(?:\[1m\])?|"
+        r"(?:[a-z0-9-]+\.)?anthropic\.claude-.+|claude-.+)", model))
+
+
+def route(args, environ, cwd):
+    # These inspect or maintain the CLI rather than start a model session. Keep
+    # login/help available even when the backend has no model configured yet.
+    if args and args[0] in {
+        "--help", "-h", "--version", "-v", "help", "auth", "update", "upgrade",
+        "install", "uninstall", "doctor", "plugin", "mcp", "agents", "config", "setup-token",
+    }:
+        return dict(environ)
+    environ = dict(environ)
+    # A nested launcher must recompute our own earlier choice, not mistake it for
+    # an operator override when --model or the active profile changes.
+    previous = environ.pop("A_CLAUDE_ROUTED_SUBAGENT_MODEL", None)
+    if (previous and environ.get("CLAUDE_CODE_SUBAGENT_MODEL") == previous
+            and environ.get("CLAUDE_CODE_SUBAGENT_MODEL_FORCE") == "1"):
+        environ.pop("CLAUDE_CODE_SUBAGENT_MODEL", None)
+        environ.pop("CLAUDE_CODE_SUBAGENT_MODEL_FORCE", None)
+    effective, model = launch_settings(args, environ, cwd)
+    # Explicit operator routing wins, including FORCE=0. Never switch accounts or
+    # override a supported subagent model that the operator deliberately selected.
+    if any(effective.get(k) for k in ROUTING_KEYS[2:]):
+        return dict(environ)
+    base = effective.get("ANTHROPIC_BASE_URL", "")
+    custom_endpoint = bool(base) and urlsplit(base).hostname != "api.anthropic.com"
+    if not custom_endpoint and native_model(model):
+        return dict(environ)
+    if not model or model == "default":
+        raise ValueError("custom backend needs an explicit working model: use --model or ANTHROPIC_MODEL")
+    # >=2.1.257: FORCE overrides frontmatter and removes Agent's model argument.
+    # Supplying the model too covers built-in Explore, which FORCE alone does not.
+    result = dict(environ)
+    result["CLAUDE_CODE_SUBAGENT_MODEL"] = model
+    result["CLAUDE_CODE_SUBAGENT_MODEL_FORCE"] = "1"
+    result["A_CLAUDE_ROUTED_SUBAGENT_MODEL"] = model
+    return result
+
+
+def main():
+    # The profile dispatcher supplies its resolved vendor binary for this launch
+    # only. Remove it before exec so children can select a different profile.
+    vendor = os.environ.pop("A_CLAUDE_MODEL_ROUTE_BIN", None)
+    binary = vendor or shutil.which("claude")
+    if not binary:
+        sys.exit("a_s_claude_model_route: claude not found on PATH")
+    # The shell and remote wrappers may find the dispatcher on PATH. Let it
+    # select the account before checking model settings for that account.
+    if not vendor and Path(binary).resolve() == Path(__file__).resolve().with_name("claude"):
+        os.execve(binary, [binary, *sys.argv[1:]], os.environ)
+    try:
+        environ = route(sys.argv[1:], os.environ, Path.cwd())
+    except ValueError as error:
+        sys.exit(f"a_s_claude_model_route: {error}")
+    os.execve(binary, [binary, *sys.argv[1:]], environ)
+
+
+if __name__ == "__main__":
+    main()

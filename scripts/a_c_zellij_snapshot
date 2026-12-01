@@ -1,0 +1,909 @@
+#!/usr/bin/env python3
+"""
+a_c_zellij_snapshot - save every zellij session, its tabs, and what each pane was
+running, then bring it all back after a crash or reboot.
+
+After a reboot zellij lists old sessions as EXITED. Resurrecting one brings tabs
+back with every command pane suspended, and pressing Enter on a Claude pane starts
+an unrelated session. This script records what each pane was really doing and
+restores it:
+
+  Claude pane   ->  claude --resume <the same session id>, same folder, same profile
+  Codex pane    ->  codex resume <the same thread id>, same folder
+  other command ->  the same command line again, in the same folder
+  idle shell    ->  a shell in the same folder
+
+Every restored command drops to a shell in its folder when it exits, so the tab
+stays usable.
+
+Usage:
+  a_c_zellij_snapshot save              capture all running sessions now
+  a_c_zellij_snapshot restore [NAME..]  rebuild sessions from the snapshot
+  a_c_zellij_snapshot list              show what the snapshot holds
+  a_c_zellij_snapshot forget NAME..     drop sessions from the snapshot
+  a_c_zellij_snapshot install [--every MIN]   add the cron job (default 60)
+  a_c_zellij_snapshot uninstall         remove the cron job
+  a_c_zellij_snapshot status            cron job, snapshot age, log path
+
+restore options:
+  --force        also rebuild sessions that are running now (kills them first)
+  -n, --dry-run  print what would be restored, change nothing
+
+How restore treats each saved session:
+  EXITED (the usual case after a reboot): deleted, then created fresh from the
+    snapshot. zellij's own resurrection data for it is dropped.
+  absent: created fresh.
+  running: left alone, unless --force.
+
+How save merges: running sessions are captured fresh. A session that is not
+running now keeps its last saved record if the machine has restarted since it
+was seen (zellij may list it as EXITED or not at all after a crash), so the
+hourly job after a reboot never wipes the snapshot. A session that disappeared
+during the same boot (you closed or deleted it) is forgotten. Remove one by hand
+with `forget NAME`.
+A pane with no live process (for example a suspended pane after zellij's own
+resurrection) keeps its previously saved record.
+
+Files (under ${XDG_STATE_HOME:-~/.local/state}/a_c_zellij_snapshot/):
+  snapshot.json        the current snapshot
+  history/             the last 48 snapshots, one per save
+  launchers/           pane start scripts written by restore
+  save.log             output of the cron job
+
+Linux and macOS. Pane processes are found through /proc on Linux, and through
+ps, lsof and sysctl on macOS.
+"""
+
+import ctypes
+import ctypes.util
+import datetime as _dt
+import fcntl
+import glob
+import json
+import os
+import re
+import shlex
+import shutil
+import socket
+import sqlite3
+import subprocess
+import sys
+import time
+
+PROG = "a_c_zellij_snapshot"
+SCRIPTS_DIR = os.path.dirname(os.path.realpath(__file__))
+STATE_DIR = os.path.join(
+    os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), PROG
+)
+SNAPSHOT = os.path.join(STATE_DIR, "snapshot.json")
+HISTORY_DIR = os.path.join(STATE_DIR, "history")
+LAUNCHER_DIR = os.path.join(STATE_DIR, "launchers")
+LOG = os.path.join(STATE_DIR, "save.log")
+HISTORY_KEEP = 48
+CRON_MARK = "# a_c_zellij_snapshot"
+
+SHELLS = {"sh", "bash", "zsh", "fish", "dash", "ksh", "tcsh", "nu"}
+# Claude flags worth carrying over to the resumed session, and whether each takes
+# a value. Everything else (prompts, --resume, --continue, --session-id, -p) is
+# dropped: the resumed session already has its history and name.
+CLAUDE_KEEP_FLAGS = {
+    "--model": True, "--permission-mode": True, "--add-dir": True,
+    "--effort": True, "--agent": True, "--settings": True, "--mcp-config": True,
+    "--name": True, "-n": True, "--remote-control": True,
+    "--dangerously-skip-permissions": False, "--chrome": False,
+}
+
+
+def die(msg, code=1):
+    print(f"{PROG}: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def zellij_bin():
+    z = shutil.which("zellij")
+    if not z:
+        die("zellij not found on PATH", 3)
+    return z
+
+
+def clean_env():
+    """Our environment without the zellij markers. Inside a zellij pane they make
+    `zellij --layout ... attach` add tabs to THAT session instead of a new one."""
+    keep = ("ZELLIJ_SOCKET_DIR", "ZELLIJ_CONFIG_DIR", "ZELLIJ_CONFIG_FILE")
+    return {k: v for k, v in os.environ.items() if not k.startswith("ZELLIJ") or k in keep}
+
+
+def zj(*args, session=None, check=False):
+    cmd = [zellij_bin()]
+    if session:
+        cmd += ["--session", session]
+    cmd += list(args)
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=30, env=clean_env())
+    if check and r.returncode != 0:
+        raise RuntimeError(f"{' '.join(cmd)}: {r.stderr.strip()}")
+    return r.stdout
+
+
+def session_states():
+    """{name: 'running' | 'exited'} for every session zellij knows."""
+    out = {}
+    for line in zj("list-sessions", "-n").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        name = line.split(" ", 1)[0]
+        out[name] = "exited" if "EXITED" in line else "running"
+    return out
+
+
+# --- process inspection ------------------------------------------------------
+# proc_table() returns pid -> {pid, ppid, pgid, tpgid, start (epoch seconds),
+# argv, cwd, env (zellij and Claude keys only)} for processes started inside a
+# zellij pane, and server_pids() the running zellij servers.
+
+IS_MAC = sys.platform == "darwin"
+ENV_KEYS = (b"ZELLIJ_SESSION_NAME", b"ZELLIJ_PANE_ID", b"CLAUDE_CONFIG_DIR")
+
+
+def _read(path, binary=False):
+    try:
+        with open(path, "rb" if binary else "r") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def _pick_env(entries):
+    env = {}
+    for kv in entries:
+        k, _, v = kv.partition(b"=")
+        if k in ENV_KEYS:
+            env[k.decode()] = v.decode(errors="replace")
+    return env
+
+
+def _is_server(argv):
+    return bool(argv) and os.path.basename(argv[0]) == "zellij" and "--server" in argv
+
+
+def _boot_time():
+    for line in (_read("/proc/stat") or "").splitlines():
+        if line.startswith("btime "):
+            return int(line.split()[1])
+    return 0
+
+
+def _linux_proc_table():
+    btime, clk = _boot_time(), os.sysconf("SC_CLK_TCK")
+    table = {}
+    for d in os.listdir("/proc"):
+        if not d.isdigit():
+            continue
+        pid = int(d)
+        env_raw = _read(f"/proc/{pid}/environ", binary=True)
+        if not env_raw or b"ZELLIJ_PANE_ID=" not in env_raw:
+            continue
+        stat = _read(f"/proc/{pid}/stat")
+        argv_raw = _read(f"/proc/{pid}/cmdline", binary=True)
+        if not stat or not argv_raw:
+            continue
+        # comm may contain spaces/parens; fields start after the last ')'
+        fields = stat[stat.rfind(")") + 2:].split()
+        try:
+            cwd = os.readlink(f"/proc/{pid}/cwd")
+        except OSError:
+            cwd = None
+        table[pid] = {
+            "pid": pid,
+            "ppid": int(fields[1]),
+            "pgid": int(fields[2]),
+            "tpgid": int(fields[5]),
+            "start": btime + int(fields[19]) / clk,
+            "argv": [a.decode(errors="replace") for a in argv_raw.rstrip(b"\0").split(b"\0")],
+            "cwd": cwd,
+            "env": _pick_env(env_raw.split(b"\0")),
+        }
+    return table
+
+
+def _linux_server_pids():
+    out = set()
+    for d in os.listdir("/proc"):
+        if d.isdigit():
+            a = (_read(f"/proc/{d}/cmdline", binary=True) or b"").rstrip(b"\0").split(b"\0")
+            if _is_server([x.decode(errors="replace") for x in a]):
+                out.add(int(d))
+    return out
+
+
+# macOS: ps gives the process tree and start times, sysctl(KERN_PROCARGS2) gives
+# the argv and environment of our own processes, lsof gives the working folder.
+
+def _tool(name):
+    return shutil.which(name) or next(
+        (p for p in (f"/usr/sbin/{name}", f"/usr/bin/{name}", f"/bin/{name}", f"/sbin/{name}")
+         if os.path.exists(p)), name)
+
+
+def _mac_ps():
+    """pid -> (ppid, pgid, tpgid, start_epoch, command string)."""
+    r = subprocess.run([_tool("ps"), "-axww", "-o", "pid=,ppid=,pgid=,tpgid=,lstart=,command="],
+                       capture_output=True, text=True, env=dict(os.environ, LC_ALL="C"))
+    out = {}
+    for line in r.stdout.splitlines():
+        f = line.split(None, 9)
+        if len(f) < 9:
+            continue
+        try:
+            start = time.mktime(time.strptime(" ".join(f[4:9]), "%a %b %d %H:%M:%S %Y"))
+            out[int(f[0])] = (int(f[1]), int(f[2]), int(f[3]), start, f[9] if len(f) > 9 else "")
+        except ValueError:
+            continue
+    return out
+
+
+class _ProcArgs:
+    CTL_KERN, KERN_ARGMAX, KERN_PROCARGS2 = 1, 8, 49
+
+    def __init__(self):
+        self.libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+        argmax = ctypes.c_int(0)
+        size = ctypes.c_size_t(ctypes.sizeof(argmax))
+        mib = (ctypes.c_int * 2)(self.CTL_KERN, self.KERN_ARGMAX)
+        self.libc.sysctl(mib, 2, ctypes.byref(argmax), ctypes.byref(size), None, 0)
+        self.size = max(argmax.value, 262144)
+        self.buf = ctypes.create_string_buffer(self.size)
+
+    def get(self, pid):
+        """(argv, env entries) of pid, or None when it is not ours or is gone."""
+        mib = (ctypes.c_int * 3)(self.CTL_KERN, self.KERN_PROCARGS2, pid)
+        size = ctypes.c_size_t(self.size)
+        if self.libc.sysctl(mib, 3, self.buf, ctypes.byref(size), None, 0) != 0:
+            return None
+        data = self.buf.raw[:size.value]
+        if len(data) < 4:
+            return None
+        argc = int.from_bytes(data[:4], sys.byteorder)
+        rest = data[4:]
+        rest = rest[rest.find(b"\0"):].lstrip(b"\0")  # skip the exec path and padding
+        parts = rest.split(b"\0")
+        argv = [a.decode(errors="replace") for a in parts[:argc]]
+        env = []
+        for e in parts[argc:]:
+            if not e:
+                break
+            env.append(e)
+        return argv, env
+
+
+def _mac_cwds(pids):
+    if not pids:
+        return {}
+    r = subprocess.run([_tool("lsof"), "-a", "-d", "cwd", "-Fn", "-p", ",".join(map(str, pids))],
+                       capture_output=True, text=True)
+    out, cur = {}, None
+    for line in r.stdout.splitlines():
+        if line.startswith("p"):
+            cur = int(line[1:])
+        elif line.startswith("n") and cur is not None:
+            out[cur] = line[1:]
+    return out
+
+
+_MAC_PS = None
+
+
+def _mac_proc_table():
+    global _MAC_PS
+    _MAC_PS = ps = _mac_ps()
+    pa = _ProcArgs()
+    table = {}
+    me = os.getpid()
+    for pid, (ppid, pgid, tpgid, start, _cmd) in ps.items():
+        if pid == me:
+            continue
+        got = pa.get(pid)
+        if not got or not any(e.startswith(b"ZELLIJ_PANE_ID=") for e in got[1]):
+            continue
+        argv, env = got
+        table[pid] = {"pid": pid, "ppid": ppid, "pgid": pgid, "tpgid": tpgid,
+                      "start": start, "argv": argv or [_cmd], "cwd": None,
+                      "env": _pick_env(env)}
+    for pid, cwd in _mac_cwds(sorted(table)).items():
+        if pid in table:
+            table[pid]["cwd"] = cwd
+    return table
+
+
+def _mac_server_pids():
+    ps = _MAC_PS if _MAC_PS is not None else _mac_ps()
+    return {pid for pid, v in ps.items() if _is_server(v[4].split())}
+
+
+def proc_table():
+    return _mac_proc_table() if IS_MAC else _linux_proc_table()
+
+
+def server_pids():
+    """PIDs of running zellij servers."""
+    return _mac_server_pids() if IS_MAC else _linux_server_pids()
+
+
+def under_server(pid, table, servers):
+    """True when pid descends from a live zellij server. Processes orphaned by a
+    killed session keep its ZELLIJ_* variables and must not be counted."""
+    seen = set()
+    while pid in table and pid not in seen:
+        seen.add(pid)
+        pid = table[pid]["ppid"]
+    return pid in servers
+
+
+def proc_start_epoch(p):
+    return p["start"]
+
+
+def base(argv0):
+    return os.path.basename(argv0).lstrip("-")
+
+
+def depth_in(pid, pids, table):
+    d = 0
+    while pid in pids and table[pid]["ppid"] in pids:
+        pid = table[pid]["ppid"]
+        d += 1
+    return d
+
+
+def claude_session_of(p):
+    cfg = p["env"].get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+    data = _read(os.path.join(cfg, "sessions", f"{p['pid']}.json"))
+    if not data:
+        return None
+    try:
+        sid = json.loads(data).get("sessionId")
+    except ValueError:
+        return None
+    return {"session_id": sid, "config_dir": p["env"].get("CLAUDE_CONFIG_DIR")} if sid else None
+
+
+def claimed_claude_ids(table):
+    """Session ids that live Claude processes own through their session files."""
+    return {cs["session_id"] for p in table.values() if (cs := claude_session_of(p))}
+
+
+def claude_fallback(p, claimed):
+    """A Claude process whose session file is gone (Claude prunes them). Use
+    --resume from its command line, else the newest transcript for its folder,
+    written after it started, that no other live Claude owns."""
+    if base(p["argv"][0]) != "claude":
+        return None
+    a = p["argv"]
+    for i, x in enumerate(a):
+        if x in ("--resume", "-r", "--session-id") and i + 1 < len(a):
+            return {"session_id": a[i + 1], "config_dir": p["env"].get("CLAUDE_CONFIG_DIR"),
+                    "guessed": True}
+    cfg = p["env"].get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+    proj = os.path.join(cfg, "projects", re.sub(r"[^A-Za-z0-9]", "-", p["cwd"] or ""))
+    since = proc_start_epoch(p) - 5
+    best = None
+    for f in glob.glob(os.path.join(proj, "*.jsonl")):
+        sid = os.path.basename(f)[:-6]
+        try:
+            m = os.path.getmtime(f)
+        except OSError:
+            continue
+        if sid in claimed or m < since:
+            continue
+        if best is None or m > best[0]:
+            best = (m, sid)
+    if not best:
+        return None
+    claimed.add(best[1])
+    return {"session_id": best[1], "config_dir": p["env"].get("CLAUDE_CONFIG_DIR"), "guessed": True}
+
+
+def is_codex(p):
+    a = p["argv"]
+    return base(a[0]) == "codex" and not any(x.startswith("app-server") for x in a[1:2])
+
+
+def codex_thread_for(cwd, since_epoch):
+    """Newest interactive Codex thread in cwd touched after the process started."""
+    dbs = sorted(glob.glob(os.path.expanduser("~/.codex/state_*.sqlite")),
+                 key=lambda s: int(re.sub(r"\D", "", os.path.basename(s)) or 0))
+    if not dbs or not cwd:
+        return None
+    try:
+        con = sqlite3.connect(f"file:{dbs[-1]}?mode=ro", uri=True, timeout=5)
+        row = con.execute(
+            "select id from threads where cwd = ? and updated_at >= ? "
+            "and coalesce(source,'') != 'exec' and coalesce(archived,0) = 0 "
+            "order by updated_at desc limit 1",
+            (cwd, int(since_epoch) - 5),
+        ).fetchone()
+        con.close()
+        return row[0] if row else None
+    except sqlite3.Error:
+        return None
+
+
+def describe_pane(pids, table, claimed):
+    """Work out what one pane is running. Returns a pane record (no tab info)."""
+    if not pids:
+        return None
+    pset = set(pids)
+    roots = sorted((p for p in pids if table[p]["ppid"] not in pset),
+                   key=lambda p: table[p]["start"])
+    root = table[roots[0]]
+    by_depth = sorted(pids, key=lambda p: (depth_in(p, pset, table), table[p]["start"]))
+
+    # 1. an agent anywhere in the pane wins (the outermost one)
+    for pid in by_depth:
+        p = table[pid]
+        cs = claude_session_of(p) or claude_fallback(p, claimed)
+        if cs:
+            rec = {"kind": "claude", "cwd": p["cwd"], "argv": p["argv"],
+                   "claude_session_id": cs["session_id"],
+                   "claude_config_dir": cs["config_dir"]}
+            if cs.get("guessed"):
+                rec["session_id_guessed"] = True
+            return rec
+    for pid in by_depth:
+        p = table[pid]
+        if is_codex(p):
+            return {"kind": "codex", "cwd": p["cwd"], "argv": p["argv"],
+                    "codex_thread_id": codex_thread_for(p["cwd"], proc_start_epoch(p))}
+
+    # 2. the terminal's foreground job, if it is not the root shell itself
+    fg = root["tpgid"]
+    if fg > 0 and fg != root["pgid"] and fg in table and fg in pset:
+        p = table[fg]
+        return {"kind": "command", "cwd": p["cwd"], "argv": p["argv"]}
+
+    # 3. the root itself
+    if base(root["argv"][0]) in SHELLS:
+        script_args = [a for a in root["argv"][1:] if not a.startswith("-")]
+        children = [table[c] for c in by_depth if table[c]["ppid"] == root["pid"]]
+        if script_args and children:
+            # a launcher script (e.g. a_c_zellij_tab's) running a command
+            p = children[0]
+            if base(p["argv"][0]) in SHELLS:
+                return {"kind": "shell", "cwd": p["cwd"] or root["cwd"]}
+            return {"kind": "command", "cwd": p["cwd"], "argv": p["argv"]}
+        return {"kind": "shell", "cwd": root["cwd"]}
+    return {"kind": "command", "cwd": root["cwd"], "argv": root["argv"]}
+
+
+# --- save --------------------------------------------------------------------
+
+def capture_session(name, table, claimed):
+    panes_json = zj("action", "list-panes", "--json", "--all", session=name)
+    try:
+        panes = json.loads(panes_json)
+    except ValueError:
+        return None
+    by_pane = {}
+    servers = server_pids()
+    for pid, p in table.items():
+        if p["env"].get("ZELLIJ_SESSION_NAME") == name and under_server(pid, table, servers):
+            by_pane.setdefault(p["env"].get("ZELLIJ_PANE_ID"), []).append(pid)
+
+    tabs = {}
+    for pane in panes:
+        if pane.get("is_plugin") or not pane.get("is_selectable", True):
+            continue
+        pos = pane.get("tab_position", 0)
+        tab = tabs.setdefault(pos, {"name": pane.get("tab_name") or f"Tab #{pos + 1}",
+                                    "position": pos, "panes": []})
+        rec = describe_pane(by_pane.get(str(pane["id"]), []), table, claimed)
+        if rec is None:
+            rec = {"kind": "unknown"}  # no live process; merge fills it from the last save
+        rec["floating"] = bool(pane.get("is_floating"))
+        rec["focused"] = bool(pane.get("is_focused"))
+        tab["panes"].append(rec)
+    tab_list = [tabs[k] for k in sorted(tabs)]
+    try:
+        active = [t["name"] for t in json.loads(zj("action", "list-tabs", "--json", session=name))
+                  if t.get("active")]
+    except ValueError:
+        active = []
+    return {"saved_at": now_iso(), "boot_id": boot_id(),
+            "active_tab": active[0] if active else None, "tabs": tab_list}
+
+
+def merge_unknown(new, old):
+    """Fill panes with no live process from the previous record of the same tab."""
+    if not old:
+        return new
+    old_tabs = {t["name"]: t for t in old.get("tabs", [])}
+    for t in new["tabs"]:
+        ot = old_tabs.get(t["name"])
+        for i, p in enumerate(t["panes"]):
+            if p["kind"] == "unknown" and ot and i < len(ot["panes"]):
+                t["panes"][i] = dict(ot["panes"][i], floating=p["floating"], focused=p["focused"])
+            elif p["kind"] == "unknown":
+                p["kind"] = "shell"
+                p.setdefault("cwd", None)
+    return new
+
+
+def boot_id():
+    """Changes on every boot, so a session missing since a reboot can be told
+    apart from one closed by hand."""
+    if not IS_MAC:
+        return (_read("/proc/sys/kernel/random/boot_id") or "").strip()
+    for key in ("kern.bootsessionuuid", "kern.boottime"):
+        r = subprocess.run([_tool("sysctl"), "-n", key], capture_output=True, text=True)
+        if r.returncode == 0 and r.stdout.strip():
+            return r.stdout.strip()
+    return ""
+
+
+def now_iso():
+    return _dt.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def load_snapshot():
+    data = _read(SNAPSHOT)
+    if not data:
+        return {"version": 1, "sessions": {}}
+    try:
+        return json.loads(data)
+    except ValueError:
+        die(f"{SNAPSHOT} is not valid JSON; fix or remove it (older copies are in {HISTORY_DIR})")
+
+
+def write_snapshot(snap):
+    os.makedirs(HISTORY_DIR, exist_ok=True)
+    tmp = SNAPSHOT + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(snap, f, indent=2)
+        f.write("\n")
+    os.replace(tmp, SNAPSHOT)
+    stamp = _dt.datetime.now().strftime("%Y-%m-%dT%H-%M-%S")
+    shutil.copyfile(SNAPSHOT, os.path.join(HISTORY_DIR, f"snapshot-{stamp}.json"))
+    old = sorted(glob.glob(os.path.join(HISTORY_DIR, "snapshot-*.json")))
+    for f in old[:-HISTORY_KEEP]:
+        os.remove(f)
+
+
+def cmd_save(_args):
+    if not (IS_MAC or os.path.isdir("/proc/self")):
+        die("save works on Linux (with /proc) and macOS only")
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with open(os.path.join(STATE_DIR, ".lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        prev = load_snapshot()
+        states = session_states()
+        table = proc_table()
+        claimed = claimed_claude_ids(table)
+        sessions = {}
+        captured = kept = 0
+        this_boot = boot_id()
+        for name in sorted(set(states) | set(prev["sessions"])):
+            state, old = states.get(name, "absent"), prev["sessions"].get(name)
+            if state == "running":
+                rec = capture_session(name, table, claimed)
+                if rec and rec["tabs"]:
+                    sessions[name] = merge_unknown(rec, old)
+                    captured += 1
+                    continue
+            if not old:
+                continue
+            # Gone during this same boot: you closed or deleted it, so forget it.
+            # Gone across a reboot or crash: keep it until it is restored. A crash
+            # can leave the session EXITED or not listed at all, so absence alone
+            # proves nothing.
+            if state == "absent" and old.get("boot_id") == this_boot:
+                continue
+            sessions[name] = old
+            kept += 1
+        dropped = sorted(set(prev["sessions"]) - set(sessions))
+        snap = {"version": 1, "host": socket.gethostname(), "saved_at": now_iso(),
+                "sessions": sessions}
+        write_snapshot(snap)
+    msg = f"{now_iso()} saved {captured} running, kept {kept} from before a restart"
+    if dropped:
+        msg += f", forgot {len(dropped)} closed: {', '.join(dropped)}"
+    print(msg)
+
+
+# --- restore -----------------------------------------------------------------
+
+def restore_command(p):
+    """Shell command line that brings pane p back, or '' for a plain shell."""
+    kind = p.get("kind")
+    if kind == "claude" and p.get("claude_session_id"):
+        keep, argv, i = [], p.get("argv", [])[1:], 0
+        while i < len(argv):
+            a = argv[i]
+            flag, eq, _ = a.partition("=")
+            if flag in CLAUDE_KEEP_FLAGS:
+                keep.append(a)
+                if (CLAUDE_KEEP_FLAGS[flag] and not eq and i + 1 < len(argv)
+                        and not argv[i + 1].startswith("-")):
+                    keep.append(argv[i + 1])
+                    i += 1
+            i += 1
+        return shlex.join(["claude", "--resume", p["claude_session_id"]] + keep)
+    if kind == "codex":
+        if p.get("codex_thread_id"):
+            return shlex.join(["codex", "resume", p["codex_thread_id"]])
+        return shlex.join(["codex"] + p.get("argv", [])[1:])
+    if kind == "command" and p.get("argv"):
+        argv = list(p["argv"])
+        if argv[0].startswith("-"):
+            argv[0] = argv[0].lstrip("-")
+        return shlex.join(argv)
+    return ""
+
+
+def write_launcher(session, tab_idx, pane_idx, p):
+    """A start script for one pane: same hygiene as a_c_zellij_tab's launcher,
+    then the restore command, then an interactive shell."""
+    d = os.path.join(LAUNCHER_DIR, re.sub(r"[^A-Za-z0-9._-]", "_", session))
+    os.makedirs(d, exist_ok=True)
+    path = os.path.join(d, f"tab{tab_idx}-pane{pane_idx}.sh")
+    cwd = p.get("cwd") or os.path.expanduser("~")
+    cmd = restore_command(p)
+    lines = [
+        "#!/usr/bin/env bash",
+        f"# Written by {PROG} restore. Brings back one pane, then keeps it as a shell.",
+        "export DISABLE_AUTO_UPDATE=true DISABLE_UPDATE_PROMPT=true",
+        # Same hygiene as a_c_zellij_tab: the zellij server hands every pane the
+        # environment of whoever created the session (here: this script).
+        'if [ -n "${VIRTUAL_ENV:-}" ]; then',
+        '    PATH="$(printf %s "$PATH" | tr : "\\n" | grep -vxF "$VIRTUAL_ENV/bin" | paste -sd: -)"; export PATH',
+        "fi",
+        "unset VIRTUAL_ENV UV UV_RUN_RECURSION_DEPTH PYTHONHOME PYTHONPATH",
+        "unset CLAUDECODE CLAUDE_CODE_SESSION_ID CLAUDE_CODE_CHILD_SESSION CLAUDE_CODE_SESSION_ATTENDED CLAUDE_PID",
+        'case "${TERM:-}" in ""|dumb|unknown) export TERM=xterm-256color ;; esac',
+        'export LANG="${LANG:-en_US.UTF-8}"',
+        f'case ":$PATH:" in *:{shlex.quote(SCRIPTS_DIR)}:*) ;; *) PATH={shlex.quote(SCRIPTS_DIR)}:"$PATH"; export PATH ;; esac',
+    ]
+    if p.get("kind") == "claude":
+        if p.get("claude_config_dir"):
+            lines.append(f"export CLAUDE_CONFIG_DIR={shlex.quote(p['claude_config_dir'])}")
+        else:
+            lines.append("unset CLAUDE_CONFIG_DIR")
+    lines.append(f"cd {shlex.quote(cwd)} 2>/dev/null || cd ~")
+    if cmd:
+        lines.append(cmd)
+    lines.append('exec "${SHELL:-/bin/zsh}" -i')
+    with open(path, "w") as f:
+        f.write("\n".join(lines) + "\n")
+    os.chmod(path, 0o755)
+    return path, cwd, cmd
+
+
+def kdl(s):
+    return '"' + str(s).replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def wait_for(pred, tries=50):
+    for _ in range(tries):
+        if pred():
+            return True
+        time.sleep(0.1)
+    return pred()
+
+
+def build_layout(name, rec):
+    """One zellij layout holding every saved tab. Creating the session from a
+    layout is the only way that works with no client attached: in zellij 0.46
+    `action new-tab` on a fresh detached session silently does nothing."""
+    out = ["layout {",
+           "    default_tab_template {",
+           '        pane size=1 borderless=true { plugin location="zellij:tab-bar"; }',
+           "        children",
+           '        pane size=1 borderless=true { plugin location="zellij:status-bar"; }',
+           "    }"]
+    used, active = set(), rec.get("active_tab")
+    for ti, t in enumerate(rec.get("tabs", [])):
+        tname, n = t["name"], 2
+        while tname in used:
+            tname, n = f"{t['name']} ({n})", n + 1
+        used.add(tname)
+        panes = t["panes"] or [{"kind": "shell"}]
+        focus = " focus=true" if t["name"] == active else ""
+        out.append(f"    tab name={kdl(tname)}{focus} {{")
+        indent = "        "
+        if len(panes) > 1:
+            out.append('        pane split_direction="vertical" {')
+            indent = "            "
+        for pi, p in enumerate(panes):
+            launcher, cwd, _ = write_launcher(name, ti, pi, p)
+            pf = " focus=true" if p.get("focused") else ""
+            out.append(f"{indent}pane command={kdl(launcher)} cwd={kdl(cwd)}{pf}")
+        if len(panes) > 1:
+            out.append("        }")
+        out.append("    }")
+    out.append("}")
+    d = os.path.join(LAUNCHER_DIR, re.sub(r"[^A-Za-z0-9._-]", "_", name))
+    os.makedirs(d, exist_ok=True)
+    path = os.path.join(d, "layout.kdl")
+    with open(path, "w") as f:
+        f.write("\n".join(out) + "\n")
+    return path
+
+
+def restore_session(name, rec, state, dry):
+    tabs = rec.get("tabs", [])
+    label = {"exited": "exited, recreating", "absent": "creating",
+             "running": "running, recreating (--force)"}[state]
+    print(f"{name}: {label} with {len(tabs)} tab(s)")
+    for t in tabs:
+        for p in t["panes"]:
+            what = restore_command(p) or "shell"
+            print(f"  [{t['name']}] {what}  (in {p.get('cwd') or '~'})")
+    if dry:
+        return True
+
+    if state == "running":
+        zj("kill-session", name)
+        wait_for(lambda: session_states().get(name) != "running")
+    if session_states().get(name):
+        zj("delete-session", "--force", name)
+        wait_for(lambda: name not in session_states())
+    layout = build_layout(name, rec)
+    subprocess.run([zellij_bin(), "--layout", layout, "attach", "--create-background", name],
+                   capture_output=True, timeout=30, env=clean_env())
+    if not wait_for(lambda: session_states().get(name) == "running"):
+        print(f"{name}: could not start the session (layout: {layout})", file=sys.stderr)
+        return False
+    got = []
+
+    def tabs_up():
+        got[:] = zj("action", "query-tab-names", session=name).splitlines()
+        return len(got) >= len(tabs)
+    if not wait_for(tabs_up, tries=100):
+        print(f"{name}: expected {len(tabs)} tabs, got {len(got)} (layout: {layout})", file=sys.stderr)
+        return False
+    return True
+
+
+def cmd_restore(args):
+    force = "--force" in args
+    dry = "-n" in args or "--dry-run" in args
+    names = [a for a in args if not a.startswith("-")]
+    snap = load_snapshot()
+    if not snap["sessions"]:
+        die(f"no snapshot yet ({SNAPSHOT}); run '{PROG} save' first")
+    unknown = [n for n in names if n not in snap["sessions"]]
+    if unknown:
+        die(f"not in the snapshot: {', '.join(unknown)}")
+    here = os.environ.get("ZELLIJ_SESSION_NAME")
+    states = session_states()
+    failed = []
+    for name in names or sorted(snap["sessions"]):
+        state = states.get(name, "absent")
+        if state == "running" and not force:
+            print(f"{name}: running, left alone (use --force to rebuild it)")
+            continue
+        if state == "running" and name == here:
+            print(f"{name}: this terminal is inside it, skipped (run restore from outside)")
+            continue
+        if not restore_session(name, snap["sessions"][name], state, dry):
+            failed.append(name)
+    if not dry:
+        print("\nAttach with: zellij attach <session>")
+    if failed:
+        die(f"some sessions did not restore cleanly: {', '.join(failed)}")
+
+
+# --- list / cron -------------------------------------------------------------
+
+def cmd_list(_args):
+    snap = load_snapshot()
+    if not snap["sessions"]:
+        print(f"No snapshot yet ({SNAPSHOT}).")
+        return
+    states = session_states()
+    print(f"Snapshot saved {snap.get('saved_at')} on {snap.get('host')}\n")
+    for name, rec in sorted(snap["sessions"].items()):
+        print(f"{name}  [{states.get(name, 'absent')}, captured {rec.get('saved_at')}]")
+        for t in rec["tabs"]:
+            for p in t["panes"]:
+                print(f"  {t['name']:<28} {p['kind']:<8} {restore_command(p) or '-'}")
+                print(f"  {'':<28} {'':<8} in {p.get('cwd') or '~'}")
+
+
+def cmd_forget(args):
+    names = [a for a in args if not a.startswith("-")]
+    if not names:
+        die("forget needs at least one session name", 2)
+    with open(os.path.join(STATE_DIR, ".lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        snap = load_snapshot()
+        missing = [n for n in names if n not in snap["sessions"]]
+        for n in names:
+            snap["sessions"].pop(n, None)
+        write_snapshot(snap)
+    for n in names:
+        print(f"{n}: {'not in the snapshot' if n in missing else 'forgotten'}")
+
+
+def read_crontab():
+    r = subprocess.run(["crontab", "-l"], capture_output=True, text=True)
+    return r.stdout if r.returncode == 0 else ""
+
+
+def write_crontab(text):
+    subprocess.run(["crontab", "-"], input=text, text=True, check=True)
+
+
+def cmd_install(args):
+    every = 60
+    if "--every" in args:
+        try:
+            every = int(args[args.index("--every") + 1])
+        except (IndexError, ValueError):
+            die("--every needs a number of minutes")
+    if not shutil.which("crontab"):
+        die("crontab not found; install cron first")
+    if every >= 60:
+        sched = f"{int(time.time()) % 60} */{every // 60} * * *" if every > 60 else f"{int(time.time()) % 60} * * * *"
+    else:
+        sched = f"*/{every} * * * *"
+    path_parts = []
+    for b in (zellij_bin(), shutil.which("python3"), shutil.which("claude"),
+              "/usr/bin/x", "/bin/x", "/usr/sbin/x", "/sbin/x"):
+        if b and os.path.dirname(b) not in path_parts:
+            path_parts.append(os.path.dirname(b))
+    env = [f"PATH={':'.join(path_parts)}", f"HOME={os.path.expanduser('~')}"]
+    # zellij finds its sessions through these (on macOS under $TMPDIR, which cron
+    # does not set), so the job needs the same values as this shell.
+    for k in ("XDG_RUNTIME_DIR", "XDG_STATE_HOME", "TMPDIR", "ZELLIJ_SOCKET_DIR"):
+        if os.environ.get(k):
+            env.append(f"{k}={os.environ[k]}")
+    os.makedirs(STATE_DIR, exist_ok=True)
+    line = (f"{sched} {' '.join(shlex.quote(e) for e in env)} "
+            f"{shlex.quote(os.path.realpath(__file__))} save >> {shlex.quote(LOG)} 2>&1 {CRON_MARK}")
+    lines = [l for l in read_crontab().splitlines() if CRON_MARK not in l]
+    lines.append(line)
+    write_crontab("\n".join(lines) + "\n")
+    print(f"Cron job installed: {sched}")
+    print(f"Log: {LOG}")
+    cmd_save([])
+
+
+def cmd_uninstall(_args):
+    cur = read_crontab()
+    lines = [l for l in cur.splitlines() if CRON_MARK not in l]
+    if len(lines) == len(cur.splitlines()):
+        print("No cron job was installed.")
+        return
+    write_crontab("\n".join(lines) + ("\n" if lines else ""))
+    print("Cron job removed. The snapshot files are kept in " + STATE_DIR)
+
+
+def cmd_status(_args):
+    job = [l for l in read_crontab().splitlines() if CRON_MARK in l]
+    print("Cron job: " + (" ".join(job[0].split()[0:5]) if job else "not installed"))
+    if os.path.exists(SNAPSHOT):
+        snap = load_snapshot()
+        print(f"Snapshot: {SNAPSHOT}")
+        print(f"  saved {snap.get('saved_at')}, {len(snap['sessions'])} session(s)")
+    else:
+        print("Snapshot: none yet")
+    if os.path.exists(LOG):
+        tail = (_read(LOG) or "").strip().splitlines()[-1:]
+        print(f"Last cron run: {tail[0] if tail else '-'}")
+
+
+def main():
+    sys.stdout.reconfigure(line_buffering=True)
+    argv = sys.argv[1:]
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return
+    cmds = {"save": cmd_save, "restore": cmd_restore, "list": cmd_list,
+            "install": cmd_install, "forget": cmd_forget, "uninstall": cmd_uninstall, "status": cmd_status}
+    if argv[0] not in cmds:
+        die(f"unknown command '{argv[0]}' (try --help)", 2)
+    cmds[argv[0]](argv[1:])
+
+
+if __name__ == "__main__":
+    main()

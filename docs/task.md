@@ -151,6 +151,14 @@ keeps its name, so peers can still message it); `a_c_remote_control on` turns it
 back on, and `a_c_remote_control` alone shows the current value. For one launch,
 `A_CLAUDE_REMOTE_CONTROL=off` in the environment overrides the saved setting.
 
+The new session runs on the same Claude profile as the session that started it.
+A machine can have several profiles (see `a_c_claude_profile`), each picked by
+`CLAUDE_CONFIG_DIR`. The tab runs in the zellij server's environment, which
+belongs to whoever first created that zellij session, so the launcher writes the
+caller's `CLAUDE_CONFIG_DIR` into itself (or unsets it when the caller is on the
+default profile). Without that, a task started from a profile session came up on
+the default profile, with another account, settings and session registry.
+
 It defaults to `--permission-mode auto`, so an unattended session never sits on
 an approval prompt. In auto mode a genuinely risky action is refused and the
 refusal is handed to the model, which then carries on; nothing waits for a human.

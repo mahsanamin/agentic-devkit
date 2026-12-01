@@ -11,6 +11,7 @@
 #   a_c_skills install [name...]     Symlink repo skills into ~/.claude/skills
 #   a_c_skills uninstall [name...]   Remove the symlinks this tool created
 #   a_c_skills status                Show link state for every repo skill
+#   a_c_skills prune                 Remove dead links to skills deleted from this repo
 #   a_c_skills list                  List the skills available in this repo
 #
 # Flags (for install/uninstall):
@@ -20,7 +21,12 @@
 #                    dangling links, are repointed without it)
 #   -h, --help       Show this help
 #
-# With no [name...], the command applies to every skill in the repo.
+# With no [name...], the command applies to every skill in the repo, and a full
+# install ends with a prune: a symlink in the target dir is removed only when it
+# no longer resolves AND it points straight into this installer's skills source
+# (SKILLS_SRC/<name>). Links into another checkout, links that still resolve,
+# and real files are never touched, so the core and each overlay prune only
+# their own deleted skills.
 # Override the target dir with CLAUDE_SKILLS_DIR (defaults to ~/.claude/skills).
 # Override the source skills dir with SKILLS_SRC (defaults to <repo>/skills).
 # CLAUDE_SKILLS_SRC remains a backwards-compatible alias.
@@ -151,6 +157,24 @@ uninstall_one() {
     esac
 }
 
+# Remove dead links that point into SKILLS_SRC: the skill was deleted from the
+# source, so the link this installer made for it is stale.
+cmd_prune() {
+    local src="${SKILLS_SRC%/}" src_abs link cur dir dir_abs
+    src_abs="$(cd -P "$src" 2>/dev/null && pwd)" || src_abs="$src"
+    for link in "$TARGET_DIR"/*; do
+        [ -L "$link" ] || continue
+        [ -e "$link" ] && continue
+        cur="$(readlink "$link")"
+        dir="$(dirname "$cur")"
+        dir_abs="$(cd -P "$dir" 2>/dev/null && pwd)" || dir_abs="$dir"
+        if [ "$dir" = "$src" ] || [ "$dir_abs" = "$src_abs" ]; then
+            run rm "$link"
+            echo -e "  ${YELLOW}pruned${NC}    $(basename "$link") ${DIM}(skill deleted from $src)${NC}"
+        fi
+    done
+}
+
 cmd_status() {
     echo -e "${BLUE}Repo skills:${NC} $SKILLS_SRC"
     echo -e "${BLUE}Target dir:${NC}  $TARGET_DIR"
@@ -184,7 +208,7 @@ main() {
     [ -d "$SKILLS_SRC" ] || { echo -e "${RED}No skills dir at $SKILLS_SRC${NC}"; exit 1; }
 
     local action="${1:-status}"; shift || true
-    local names=()
+    local names=() explicit=false
     while [ "$#" -gt 0 ]; do
         case "$1" in
             -n|--dry-run) DRY_RUN=true ;;
@@ -197,8 +221,14 @@ main() {
     done
 
     # No explicit names -> operate on all discovered skills.
+    [ "${#names[@]}" -gt 0 ] && explicit=true
     if [ "${#names[@]}" -eq 0 ]; then
         while read -r n; do [ -n "$n" ] && names+=("$n"); done < <(discover_skills)
+    fi
+    if [ "$action" = prune ]; then
+        $DRY_RUN && echo -e "${YELLOW}(dry run)${NC}"
+        cmd_prune
+        exit 0
     fi
     if [ "${#names[@]}" -eq 0 ] && { [ "$action" = install ] || [ "$action" = uninstall ]; }; then
         echo -e "${YELLOW}No skills found in $SKILLS_SRC${NC}"; exit 0
@@ -212,7 +242,8 @@ main() {
             $DRY_RUN || mkdir -p "$TARGET_DIR"
             $DRY_RUN && echo -e "${YELLOW}(dry run)${NC}"
             echo -e "${BLUE}Installing into${NC} $TARGET_DIR"
-            for n in "${names[@]}"; do install_one "$n"; done ;;
+            for n in "${names[@]}"; do install_one "$n"; done
+            $explicit || cmd_prune ;;
         uninstall)
             $DRY_RUN && echo -e "${YELLOW}(dry run)${NC}"
             echo -e "${BLUE}Uninstalling from${NC} $TARGET_DIR"

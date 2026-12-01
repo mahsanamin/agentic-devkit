@@ -47,6 +47,38 @@ overridden with `CODEX_AGENT_MODEL_HAIKU`, `CODEX_AGENT_MODEL_SONNET`, and
 `CODEX_AGENT_MODEL_OPUS`; equivalent `*_EFFORT_*` variables control reasoning effort. AGY uses
 its stable `flash` and `pro` routing tiers.
 
+### Claude custom backends
+
+The shell's `claude` command, generated profile commands, and task/remote launchers use
+`scripts/a_s_claude_model_route` before starting Claude. External authentication wrappers can
+call that helper with their normal Claude arguments too. `command claude` and direct binary
+launches bypass it. Reload the shell after installing, then relaunch existing sessions. Existing
+managed profile commands need a one-time `a_c_claude_profile add <name>` to regenerate their
+launcher; the core installer does not rewrite those commands.
+
+On a custom `ANTHROPIC_BASE_URL` or a non-native parent model alias, the helper sets
+`CLAUDE_CODE_SUBAGENT_MODEL` to the configured parent model and
+`CLAUDE_CODE_SUBAGENT_MODEL_FORCE=1` in that child process only. Claude Code 2.1.257 or later
+ignores agent frontmatter and removes the Agent tool's explicit model choice under FORCE. Setting
+both variables also covers built-in Explore. Native routes retain their cheap tiers. Explicit
+operator settings for either subagent variable win, including FORCE=0.
+
+The helper reads routing fields from the active profile's user settings, repository settings,
+local settings, and `--settings`, respecting `--setting-sources`. `--model` wins over
+`ANTHROPIC_MODEL`, which wins over the settings model. A custom endpoint without an explicit
+model stops before launch rather than guessing. Managed policy is still enforced by Claude; the
+helper does not read managed settings. Use an explicit model when managed policy selects it.
+No backend/account is switched and no settings file is changed.
+
+This is launch-time avoidance, not reactive fallback. There are no API probes or retry loops.
+The forced model is the configured model at launch; after `/model` changes it, relaunch to update
+subagent routing. If the first delegated request explicitly reports an unsupported model, stop
+delegating and finish read-only work inline on the working model. Do not infer this from a generic
+403, auth, permission, rate-limit, schema or service error. Tests use a stub CLI, not billed calls.
+
+References: [model selection and FORCE](https://code.claude.com/docs/en/sub-agents.md#run-every-subagent-on-one-model),
+[environment variables](https://code.claude.com/docs/en/env-vars.md).
+
 Claude tool names in canonical frontmatter are translated to documented AGY names such as
 `Read` to `view_file`, `Bash` to `run_command`, and `Edit` to `replace_file_content`. Codex
 agents inherit available tools and receive a safety boundary derived from required capabilities.

@@ -32,7 +32,7 @@ with tempfile.TemporaryDirectory(prefix='task-provider-', dir=os.environ.get('TM
         kit = case / 'kit'
         scripts = kit / 'scripts'
         scripts.mkdir(parents=True)
-        for filename in ('a_c_task_start', 'a_c_task_resume', 'a_s_task_common.sh', 'a_s_task_launch', 'a_c_claude_remote', 'a_c_agent_mode'):
+        for filename in ('a_c_task_start', 'a_c_task_resume', 'a_s_task_common.sh', 'a_s_task_launch', 'a_c_claude_remote', 'a_s_claude_model_route', 'a_c_agent_mode'):
             shutil.copy2(source / 'scripts' / filename, scripts / filename)
         shutil.copytree(source / 'config/agent-modes', kit / 'config/agent-modes')
         bindir = case / 'bin'

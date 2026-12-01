@@ -76,6 +76,7 @@ source "$MY_WORKFLOW_DIR/sourced/worktree.sh"
 source "$MY_WORKFLOW_DIR/sourced/git.sh"
 source "$MY_WORKFLOW_DIR/sourced/doctor.sh"
 source "$MY_WORKFLOW_DIR/sourced/task.sh"
+source "$MY_WORKFLOW_DIR/sourced/claude.sh"
 # MACHINE_NAME in grey at the start of a zsh or bash prompt. A_PROMPT_MACHINE_NAME=0 turns it off.
 source "$MY_WORKFLOW_DIR/sourced/prompt.sh"
 # Linux without a desktop login: unlock the GNOME keyring once per boot, and make acli
